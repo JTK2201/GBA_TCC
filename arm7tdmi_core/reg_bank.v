@@ -58,6 +58,7 @@ module reg_bank (
     output wire [31:0] rd_a,          // read data A
     output wire [31:0] rd_b,          // read data B
 
+    input  wire        user_bank,     // STM^/LDM^: port S and the GPR write use the user bank
     input  wire [3:0]  rs,            // register S address (Rs)
     output wire [31:0] rd_s,          // read data S
 
@@ -75,6 +76,9 @@ module reg_bank (
     // === Status Registers (CPSR + SPSR) =====================================
     input  wire [3:0]  nzcv,
     input  wire        set_condition_f,
+    input  wire        msr_write,
+    input  wire        pc_read_ahead, // r15 on ports A/B reads PC+4 (see decoder)
+    input  wire [1:0]  msr_fields,
     input  wire        PSR_wr_en,
     input  wire        PSR_rd_en,
     input  wire        PSR_sel_f,
@@ -104,6 +108,8 @@ module reg_bank (
 );
 
     wire [31:0] cpsr_wdata;
+    wire [4:0]  xfer_mode;            // bank for port S and the GPR write port
+    assign      xfer_mode = user_bank ? 5'b10000 : cpsr_mode;
     wire [31:0] spsr_wdata;
 
     // =========================================================================
@@ -174,12 +180,12 @@ module reg_bank (
                 if (rd_addr < 8) begin
                     r_low[rd_addr] <= write_data;
                 end else if (rd_addr < 13) begin
-                    if (cpsr_mode == 5'b10001) // FIQ
+                    if (xfer_mode == 5'b10001) // FIQ
                         r_mid_fiq[rd_addr-8] <= write_data;
                     else
                         r_mid[rd_addr-8] <= write_data;
                 end else if (rd_addr < 15) begin
-                    r_sp_lr[bank_idx(cpsr_mode)][rd_addr-13] <= write_data;
+                    r_sp_lr[bank_idx(xfer_mode)][rd_addr-13] <= write_data;
                 end else if (rd_addr == 15) begin
                     if (PSR_wr_en && set_condition_f && spsr_idx(cpsr_mode) != -1) pc_reg <= spsr_reg[spsr_idx(cpsr_mode)][5] ? {write_data[31:1], 1'b0} : {write_data[31:2], 2'b00};
                     else if (set_thumb) pc_reg <= write_data[0] ? {write_data[31:1], 1'b0} : {write_data[31:2], 2'b00};
@@ -237,7 +243,23 @@ module reg_bank (
 
             // CPSR/SPSR write (MSR, exception entry, etc.)
             if (PSR_wr_en) begin
-                if (PSR_sel_f) begin
+                // MSR takes bits from the operand, not the ALU's NZCV result.
+                // Only implemented fields are writable; USR cannot change
+                // CPSR control, and MSR cannot switch the execution state.
+                if (msr_write) begin
+                    if (PSR_sel_f) begin
+                        if (spsr_idx(cpsr_mode) != -1) begin
+                            if (msr_fields[1]) spsr_reg[spsr_idx(cpsr_mode)][31:28] <= write_data[31:28];
+                            if (msr_fields[0]) spsr_reg[spsr_idx(cpsr_mode)][7:0] <= write_data[7:0];
+                        end
+                    end else begin
+                        if (msr_fields[1]) cpsr_reg[31:28] <= write_data[31:28];
+                        if (msr_fields[0] && cpsr_mode != 5'b10000) begin
+                            cpsr_reg[7:6] <= write_data[7:6];
+                            cpsr_reg[4:0] <= write_data[4:0];
+                        end
+                    end
+                end else if (PSR_sel_f) begin
                     if (spsr_idx(cpsr_mode) != -1) begin
                         if (exception_entry) begin // Exception Entry Handler
                             spsr_reg[spsr_idx(cpsr_mode)] <= cpsr_reg;
@@ -281,7 +303,7 @@ module reg_bank (
         else if (ra < 15)
             rd_a_int = r_sp_lr[bank_idx(cpsr_mode)][ra-13];
         else
-            rd_a_int = pc_reg;         // r15 → architectural PC for the active instruction
+            rd_a_int = pc_reg + (pc_read_ahead ? 32'd4 : 32'd0); // r15 → architectural PC
     end
 
     always @* begin
@@ -293,7 +315,7 @@ module reg_bank (
         else if (rb < 15)
             rd_b_int = r_sp_lr[bank_idx(cpsr_mode)][rb-13];
         else
-            rd_b_int = pc_reg;
+            rd_b_int = pc_reg + (pc_read_ahead ? 32'd4 : 32'd0);
     end
 
     always @* begin
@@ -301,9 +323,9 @@ module reg_bank (
         if (rs < 8)
             rd_s_int = r_low[rs];
         else if (rs < 13)
-            rd_s_int = (cpsr_mode == 5'b10001) ? r_mid_fiq[rs-8] : r_mid[rs-8];
+            rd_s_int = (xfer_mode == 5'b10001) ? r_mid_fiq[rs-8] : r_mid[rs-8];
         else if (rs < 15)
-            rd_s_int = r_sp_lr[bank_idx(cpsr_mode)][rs-13];
+            rd_s_int = r_sp_lr[bank_idx(xfer_mode)][rs-13];
         else
             rd_s_int = pc_reg;
     end

@@ -30,6 +30,12 @@
 //  `USE_ONCHIP_GAMEPAK` selects the M10K-backed, WAITCNT-timed ROM used by the
 //  exact-top hw-test harness. Access size, SEQ, and sign-extension controls come
 //  from the currently selected CPU or DMA master.
+//
+//  `USE_SDCARD_LOADER` (with USE_ONCHIP_GAMEPAK = 0) adds the boot-time
+//  microSD ROM loader (code/sdcard_loader/, CatalexV1.0 SPI module on
+//  GPIO_1[3:0]). It owns the SDRAM host port while `loader_active` and holds
+//  the CPU, timers, IO registers, and PPU in reset through `sys_nrst` until the
+//  whole ROM is in SDRAM. See code/sdcard_loader/README.md.
 // =============================================================================
 
 module gba_rev0(
@@ -126,7 +132,18 @@ localparam MIF_VRAM_MIRROR      = "code/hw-test/mif/vram-mirror.mif";
 
 parameter BIOS_INIT_FILE = "code/hw-test/mif/GBA_bios.mif";
 parameter GAMEPAK_INIT_FILE = MIF_RAM_ACCESS_TIMING;  // <-- select hw-test here
-parameter USE_ONCHIP_GAMEPAK = 1'b1;
+parameter USE_ONCHIP_GAMEPAK = 1'b0;
+// Boot-time microSD ROM loader. It fills the SDRAM-backed PAK, so it is built
+// only when USE_ONCHIP_GAMEPAK = 0. Off by default: without a card it would
+// hold the CPU in reset, so SDRAM-PAK builds and regressions that run without
+// a card keep it off. An SD build sets USE_ONCHIP_GAMEPAK = 0 and this = 1.
+parameter USE_SDCARD_LOADER = 1'b1;
+localparam SDCARD_LOADER_EN = USE_SDCARD_LOADER && !USE_ONCHIP_GAMEPAK;
+// Cart RAM is plain SRAM unless the loaded ROM carries the "FLASH1M_V" library
+// tag (detected by the SD loader), which selects the emulated FLASH1M chip
+// (code/memory/cart_flash.v). FORCE_FLASH1M selects it regardless -- for
+// simulations that preload SDRAM without the loader.
+parameter FORCE_FLASH1M = 1'b0;
 
 //=======================================================
 //  REG/WIRE declarations
@@ -147,6 +164,26 @@ wire clock_n = clock_cpu_n;
 //wire clock_n = !clock_cpu;
 
 wire nrst;
+
+// SD loader status. Without the loader these are constants (active = 0,
+// done = 1), so sys_nrst == nrst and every path below keeps its original form.
+wire        loader_active;
+wire        loader_done;
+wire        loader_error;
+wire [3:0]  loader_error_code;
+wire [31:0] loader_bytes;
+wire [31:0] loader_rom_length;
+wire [15:0] loader_init_diag;
+wire [27:0] loader_sdram_addr;
+wire [31:0] loader_sdram_wdata;
+wire        loader_sdram_wr_en;
+wire        loader_flash512, loader_save_none;
+wire        loader_flash1m;        // ROM uses FLASH1M saves (valid once done)
+
+// CPU-side reset: held until the whole ROM is in SDRAM. The SDRAM controller,
+// the LCD stack, the input synchronizers, and the debug monitors stay on the
+// raw board reset, since the loader needs SDRAM running to fill it.
+wire sys_nrst = nrst && loader_done;
 
 wire tap_en;
 
@@ -388,8 +425,8 @@ reg ppu_video_dma_armed = 1'b0;
 // DMA3 video capture is enabled for a frame only if special timing was already
 // programmed when that frame began. Requests then cover VCOUNT 2 through 161;
 // enabling DMA3 after VCOUNT becomes 0 therefore waits until the next frame.
-always @(posedge clock or negedge nrst) begin
-    if (!nrst)
+always @(posedge clock or negedge sys_nrst) begin
+    if (!sys_nrst)
         ppu_video_dma_armed <= 1'b0;
     else if (ppu_frame_start)
         ppu_video_dma_armed <= dma3cnt_h_o[15] &&
@@ -403,7 +440,7 @@ reg ppu_vcount_match_qq;
 reg ppu_vcount_match_qqq;
 reg ppu_vcount_irq;
 always @(posedge clock) begin
-    if (!nrst) begin
+    if (!sys_nrst) begin
         ppu_vcount_match_q <= 1'b0;
         ppu_vcount_match_qq <= 1'b0;
         ppu_vcount_match_qqq <= 1'b0;
@@ -443,8 +480,8 @@ wire        halt_wake = |(ie_reg & if_reg);
 // IF, IE, and IME settle on clock_n. Propagate their combined request for one
 // full CPU cycle before the decoder's existing nIRQ input synchronizer; HALT
 // wake remains tied to enabled IF directly and is therefore unaffected.
-always @(posedge clock or negedge nrst) begin
-    if (!nrst)
+always @(posedge clock or negedge sys_nrst) begin
+    if (!sys_nrst)
         nIRQ_cpu <= 1'b1;
     else
         nIRQ_cpu <= nIRQ;
@@ -461,7 +498,12 @@ reg halt_request_seen = 0;
 reg [1:0] dma_halt_wake_wait = 0;
 wire mem_ready = !busy && &ready_mem;
 reg dma_ppu_ram_wait_sampled = 1'b0;
-wire dma_mem_hold = !mem_ready || dma_ppu_ram_wait_sampled;
+// DMA completion. Palette/VRAM/OAM finish on the inverse edge, so their
+// ready is taken as sampled there (as nWAIT samples it for the CPU): the live
+// level after a finished 32-bit access is already the next access's first
+// wait (the request stays up while DMA holds), which held DMA forever.
+wire dma_mem_hold = busy || !(&{ready_mem[6:4], ready_mem[0]}) ||
+                    dma_ppu_ram_wait_sampled;
 wire bus_request = (|dma_request) ||
                    (!(|dma_pending) && !(|dma_active) && !nMREQ_cpu);
 wire cpu_cycle_accepted = bus_request && !(|dma_active) && nWAIT;
@@ -480,8 +522,8 @@ reg bus_request_toggle = 0;
 // DMA breaks the CPU's external sequential stream. Keep the decoder's
 // pipeline classification intact, but expose the first accepted CPU bus cycle
 // after DMA as non-sequential to every memory region.
-always @(posedge clock or negedge nrst) begin
-    if (!nrst)
+always @(posedge clock or negedge sys_nrst) begin
+    if (!sys_nrst)
         dma_forced_nonseq <= 1'b0;
     else if (|dma_active)
         dma_forced_nonseq <= 1'b1;
@@ -500,12 +542,16 @@ always @(posedge clock_n) begin
     // level-held with the stopped CPU bus. Consume each write once, hold the
     // CPU for the two HALT transition cycles, then let an enabled pending
     // interrupt release the held transfer.
-    nWAIT <= (!dma_cpu_hold && mem_ready &&
-              (!nrst || cpu_run_allowed));
+    // While the SD loader owns SDRAM the CPU is held in reset (sys_nrst); its
+    // clock must keep running for that reset to complete, so loader traffic on
+    // `busy` must not stop it.
+    nWAIT <= loader_active ||
+             (!dma_cpu_hold && mem_ready &&
+              (!sys_nrst || cpu_run_allowed));
 end
 
-always @(posedge clock_n or negedge nrst) begin
-    if (!nrst) begin
+always @(posedge clock_n or negedge sys_nrst) begin
+    if (!sys_nrst) begin
         cpu_halted <= 1'b0;
         halt_transition_wait <= 1'b0;
         halt_request_seen <= 1'b0;
@@ -542,8 +588,8 @@ end
 // Every accepted CPU or DMA cycle changes this token before the following
 // inverse-clock request edge. It distinguishes identical consecutive Game Pak
 // accesses without changing the level-held ready/nWAIT protocol.
-always @(posedge clock or negedge nrst) begin
-    if (!nrst)
+always @(posedge clock or negedge sys_nrst) begin
+    if (!sys_nrst)
         bus_request_toggle <= 1'b0;
     else if (bus_request && ((|dma_active) ? mem_ready : nWAIT))
         bus_request_toggle <= !bus_request_toggle;
@@ -552,8 +598,8 @@ end
 // The external bus retains the most recently accepted CPU opcode. Thumb
 // fetches occupy only one halfword, so both halves of the 32-bit latch carry
 // the fetched opcode. Unmapped and write-only reads expose this value.
-always @(posedge clock or negedge nrst) begin
-    if (!nrst)
+always @(posedge clock or negedge sys_nrst) begin
+    if (!sys_nrst)
         cpu_open_bus <= 32'd0;
     else if (cpu_cycle_accepted && !nRW_CPU && !nOPC_cpu)
         cpu_open_bus <= (MAS_cpu == 2'b01) ? {2{data_bus[15:0]}}
@@ -564,8 +610,8 @@ end
 // qualifies its protected system-control writes, including DMA transfers that
 // run while a BIOS routine owns the stalled CPU. Game Pak prefetch may continue
 // during that instruction's internal or non-cartridge data cycles.
-always @(posedge clock or negedge nrst) begin
-    if (!nrst) begin
+always @(posedge clock or negedge sys_nrst) begin
+    if (!sys_nrst) begin
         cpu_exec_bios <= 1'b0;
         cpu_exec_gamepak <= 1'b0;
     end else if (cpu_cycle_accepted && !nRW_CPU && !nOPC_cpu) begin
@@ -581,7 +627,7 @@ end
 
 arm7tdmi_top arm7tdmi_top(
 	.MCLK		(clock),
-	.reset_n	(nrst),
+	.reset_n	(sys_nrst),
 
 	.nWAIT	(nWAIT),
 
@@ -704,21 +750,60 @@ bus_arbiter bus_arbiter (
     .nRW           (nRW)
 );
 
+// Cart RAM front end: SRAM passthrough, or the emulated FLASH1M chip. Its
+// command state advances on the same accepted-cycle condition as
+// bus_request_toggle; it adds no stall source (erase is a tag-counter bump).
+wire        cart_access = rden_cartram || we_cartram;
+wire [27:0] cart_sd_addr;
+wire [1:0]  cart_sd_MAS;
+wire [31:0] cart_sd_wdata;
+wire        cart_sd_rd, cart_sd_wr;
+
+cart_flash cart_flash (
+    .clock       (clock),
+    .nrst        (sys_nrst),
+    .flash_en    (loader_flash1m || loader_flash512 || FORCE_FLASH1M),
+    .flash_512   (loader_flash512 && !loader_flash1m && !FORCE_FLASH1M),
+    .save_none   (loader_save_none && !FORCE_FLASH1M),
+    .cycle_done  (bus_request && ((|dma_active) ? mem_ready : nWAIT)),
+    .addr        (addr_bus[27:0]),
+    .MAS         (MAS),
+    .sign_extend (sign_extend),
+    .wr_data     (data_bus),
+    .rd          (rden_cartram),
+    .wr          (we_cartram),
+    .rd_data     (data_cartram),
+    .sd_addr     (cart_sd_addr),
+    .sd_MAS      (cart_sd_MAS),
+    .sd_wr_data  (cart_sd_wdata),
+    .sd_rd       (cart_sd_rd),
+    .sd_wr       (cart_sd_wr),
+    .sd_rd_data  (data_sdram)
+);
+
+// The SD loader owns the single SDRAM host port while `loader_active` (the CPU
+// is then held in reset, and its reads never reach SDRAM). Otherwise the port
+// follows the shared CPU/DMA bus exactly as before.
 sdram_controller_top sdram_controller(
     .clock      (clock_n),
     .clock_sdram(clock_sdram),
     .nrst       (nrst),
-    .MAS        (MAS),
-    .sign_extend (sign_extend),
+    .MAS        (loader_active ? 2'b01 :                // loader: halfwords
+                 cart_access   ? cart_sd_MAS : MAS),
+    .sign_extend (loader_active ? 1'b0 : sign_extend),
     .sram_wait  (wscnt_reg[1:0]),
 
-    .rd_en      ((!USE_ONCHIP_GAMEPAK && rden_pakrom) ||
-                 rden_ewram || rden_cartram),
-    .wr_en      ((!USE_ONCHIP_GAMEPAK && we_pakrom) ||
-                 we_ewram || we_cartram),
+    .rd_en      (!loader_active &&
+                 ((!USE_ONCHIP_GAMEPAK && rden_pakrom) ||
+                  rden_ewram || cart_sd_rd)),
+    .wr_en      (loader_active ? loader_sdram_wr_en :
+                 ((!USE_ONCHIP_GAMEPAK && we_pakrom) ||
+                  we_ewram || cart_sd_wr)),
 	
-    .addr       (addr_bus[27:0]),
-    .wr_data    (data_bus),
+    .addr       (loader_active ? loader_sdram_addr  :
+                 cart_access   ? cart_sd_addr       : addr_bus[27:0]),
+    .wr_data    (loader_active ? loader_sdram_wdata :
+                 cart_access   ? cart_sd_wdata      : data_bus),
     .rd_data    (data_sdram),
     .busy       (busy),
     
@@ -734,9 +819,19 @@ sdram_controller_top sdram_controller(
 );
 
 assign DRAM_CLK = clock_sdram_d;
-assign data_pakrom = USE_ONCHIP_GAMEPAK ? data_gamepak : data_sdram;
+// Game Pak reads past the loaded ROM image return the address bus pattern:
+// each halfword reads (address >> 1) & 0xFFFF (jsmolka unsafe.gba test 2).
+wire        rom_open_bus = (loader_rom_length != 32'd0) &&
+                           ({1'b0, addr_bus[24:0]} >= loader_rom_length[25:0]);
+wire [15:0] rom_bus_half = addr_bus[16:1];
+wire [7:0]  rom_bus_byte = addr_bus[0] ? rom_bus_half[15:8] : rom_bus_half[7:0];
+wire [31:0] rom_bus_data =
+    (MAS == 2'b10) ? {addr_bus[16:2], 1'b1, addr_bus[16:2], 1'b0} :
+    (MAS == 2'b01) ? {{16{sign_extend & rom_bus_half[15]}}, rom_bus_half} :
+                     {{24{sign_extend & rom_bus_byte[7]}}, rom_bus_byte};
+assign data_pakrom = USE_ONCHIP_GAMEPAK ? data_gamepak :
+                     rom_open_bus ? rom_bus_data : data_sdram;
 assign data_ewram = data_sdram;
-assign data_cartram = data_sdram;
 
 bios #(
     .INIT_FILE (BIOS_INIT_FILE)
@@ -761,7 +856,7 @@ generate
             .INIT_FILE (GAMEPAK_INIT_FILE)
         ) gamepak_rom (
             .clk            (clock_n),
-            .nrst           (nrst),
+            .nrst           (sys_nrst),
             .addr           (addr_bus[27:0]),
             .rden           (rden_pakrom),
             .wren           (we_pakrom),
@@ -870,10 +965,10 @@ assign ready_mem[4] = 1'b1;
 
 gba_timers gba_timers (
     .clk           (clock_n),
-    .reset_n       (nrst),
+    .reset_n       (sys_nrst),
     .addr          (addr_bus[11:0]),
     .wdata         (data_bus),
-    .we            (we_ioram),
+    .we            (we_ioram && (addr_bus[15:10] == 6'd0)),
     .size          (MAS),
     .tm0_count_o   (tm0_count),
     .tm0_control_o (tm0_control),
@@ -888,9 +983,9 @@ gba_timers gba_timers (
 
 io_registers io_registers (
     .clk	(clock_n),
-    .reset_n	(nrst),
+    .reset_n	(sys_nrst),
     //---------------- CPU bus ----------------
-    .addr	(addr_bus[11:0]),
+    .addr	(addr_bus[15:0]),
     .wdata	(data_bus),
     .open_bus_i (cpu_open_bus),
     .system_write_enable_i (cpu_exec_bios),
@@ -1004,7 +1099,7 @@ wire        lcd_ppu_vblank;
 
 ppu ppu (
     .clock                  (clock),
-    .reset                  (!nrst),
+    .reset                  (!sys_nrst),
     .enable                 (1'b1),
     .display_mode           (ppu_dispcnt[2:0]),
     .display_frame          (ppu_dispcnt[4]),
@@ -1127,7 +1222,61 @@ assign GPIO_0[16]   = lcd_csx;
 assign GPIO_0[17]   = lcd_dcx;
 assign GPIO_0[18]   = lcd_wrx;
 assign GPIO_0[19]   = lcd_rst_n;
-// GPIO_0[35:20] left unassigned (require QSF pin assignments before synthesis).
+// GPIO_0[35:20] left unassigned.
+
+// ---------------------------------------------------------------------------
+// Boot-time microSD ROM loader (CatalexV1.0 module, SPI mode, raw sectors).
+// GPIO_1[3:0] = {MISO, MOSI, SCK, CS}; the module's VCC must be on 5 V. Kept off
+// GPIO_0, whose jumper harness carries the LCD bus: crosstalk from it already
+// caused spurious LCD strobes, and a spurious SCK edge corrupts an SD command.
+// Runs on clock_n, the SDRAM wrapper's host clock, so it adds no clock
+// crossing. It stays on the raw board reset: KEY[0] reloads the ROM.
+generate
+    if (SDCARD_LOADER_EN) begin : generate_sdcard_loader
+        wire sd_cs_n, sd_sclk, sd_mosi;
+
+        rom_loader sdcard_loader (
+            .clk           (clock_n),
+            .rst_n         (nrst),
+            .sd_cs_n       (sd_cs_n),
+            .sd_sclk       (sd_sclk),
+            .sd_mosi       (sd_mosi),
+            .sd_miso       (GPIO_1[3]),
+            .sdram_addr    (loader_sdram_addr),
+            .sdram_wdata   (loader_sdram_wdata),
+            .sdram_wr_en   (loader_sdram_wr_en),
+            .sdram_busy    (busy),
+            .loader_active (loader_active),
+            .loader_done   (loader_done),
+            .loader_error  (loader_error),
+            .error_code    (loader_error_code),
+            .rom_length    (loader_rom_length),
+            .bytes_loaded  (loader_bytes),
+            .init_diag     (loader_init_diag),
+            .save_flash1m  (loader_flash1m),
+            .save_flash512 (loader_flash512),
+            .save_none     (loader_save_none)
+        );
+
+        assign GPIO_1[0] = sd_cs_n;
+        assign GPIO_1[1] = sd_sclk;
+        assign GPIO_1[2] = sd_mosi;
+    end else begin : generate_no_sdcard_loader
+        assign loader_active      = 1'b0;
+        assign loader_done        = 1'b1;
+        assign loader_error       = 1'b0;
+        assign loader_error_code  = 4'd0;
+        assign loader_bytes       = 32'd0;
+        assign loader_rom_length  = 32'd0;
+        assign loader_init_diag   = 16'd0;
+        assign loader_flash1m     = 1'b0;
+        assign loader_flash512    = 1'b0;
+        assign loader_save_none   = 1'b0;
+        assign loader_sdram_addr  = 28'd0;
+        assign loader_sdram_wdata = 32'd0;
+        assign loader_sdram_wr_en = 1'b0;
+    end
+endgenerate
 
 // ---------------------------------------------------------------------------
 // LCD bring-up dashboard (panel disconnected). OBSERVATION ONLY: touches no LCD
@@ -1265,6 +1414,28 @@ wire [23:0] cpu_dbg_sel  = (SW[7:6] == 2'b00) ? cpu_dbg_pc   :
                            (SW[7:6] == 2'b10) ? cpu_dbg_cpsr :
                                                 cpu_dbg_addr;
 
+// SW[5] snapshot: a running CPU's PC changes too fast to read, so each 0->1 flip
+// of SW[5] freezes PC, LR, and CPSR, shown while SW[5] = 1. Full 24-bit offsets
+// (a 16 MiB ROM does not fit the live view's 20 bits):
+//   00 = PC[23:0]   01 = LR[23:0]   10 = CPSR (as above)
+//   11 = {0, PC region, 0, LR region, 00}   e.g. 080800 = both in the Game Pak
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *)
+reg [2:0]  dbg_snap_sync = 3'b000;
+reg [31:0] snap_pc = 32'd0, snap_lr = 32'd0, snap_cpsr = 32'd0;
+always @(posedge clock) begin
+    dbg_snap_sync <= {dbg_snap_sync[1:0], SW[5]};
+    if (dbg_snap_sync[2:1] == 2'b01) begin
+        snap_pc   <= r[15];
+        snap_lr   <= r[14];
+        snap_cpsr <= CPSR;
+    end
+end
+wire [23:0] cpu_dbg_snap = (SW[7:6] == 2'b00) ? snap_pc[23:0] :
+                           (SW[7:6] == 2'b01) ? snap_lr[23:0] :
+                           (SW[7:6] == 2'b10) ? {snap_cpsr[31:24], 8'h00, snap_cpsr[7:0]} :
+                                                {4'h0, snap_pc[27:24], 4'h0, snap_lr[27:24], 8'h00};
+wire [23:0] cpu_dbg_view = SW[5] ? cpu_dbg_snap : cpu_dbg_sel;
+
 // The panel reset (lcd_rst_n) is asserted low for only ~1.5 us during init, invisible on an LED.
 // Make it observable/sticky: cleared while KEY[0] reset is held, set once the reset pulse fires.
 // So LEDR[4] goes OFF when you press reset and turns back ON once init has pulsed the panel reset.
@@ -1382,10 +1553,23 @@ dma dma3 (
     .nIRQ		(nirq_dma3)
 );
 
+// Until the ROM is loaded the CPU is held in reset and its debug view means
+// nothing, so HEX shows the SD loader instead: HEX5 = A while loading or E on
+// failure, HEX4 = error code (1 init, 2 descriptor read, 3 magic, 4 length,
+// 5 ROM read, 6 overrun, 7 checksum), HEX3:0 = KiB written to SDRAM. On an init failure
+// (E1) HEX3:2 is instead the index of the SD command that failed (00 CMD0,
+// 08 CMD8, 37 CMD55, 29 ACMD41, 3A CMD58) and HEX1:0 the card's last R1
+// (FF = no answer at all).
+wire        loader_hex_en = !loader_done;
+wire [23:0] loader_hex    = {loader_error ? 4'hE : 4'hA, loader_error_code,
+                             (loader_error && loader_error_code == 4'd1)
+                                 ? loader_init_diag : loader_bytes[25:10]};
+
 // {r[7][3:0],addr_bus[7:0], r[0][11:0]}
 // {r[0][7:0], addr_bus[27:24], addr_bus[15:0]}
 seg_display seg_display(
-    .in(SW[8] ? lcd_dbg_word : {8'd0, cpu_dbg_sel}),
+    .in(loader_hex_en ? {8'd0, loader_hex} :
+        SW[8] ? lcd_dbg_word : {8'd0, cpu_dbg_view}),
 	.clk (clock),
 
     .s0(HEX0),

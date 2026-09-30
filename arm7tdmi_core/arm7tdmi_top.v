@@ -151,6 +151,8 @@ module arm7tdmi_top (
     localparam [5:0] THUMB_HI_OP       = 6'd20;
     localparam [5:0] THUMB_PC_REL_LOAD = 6'd21;
     localparam [5:0] THUMB_PUSH_POP    = 6'd29;
+    localparam [5:0] THUMB_LOAD_ADDR   = 6'd27;
+    localparam [5:0] BD_LS_INST        = 6'd10;
 
     // BX writes the raw register value through the ALU, including its state
     // selector in bit 0. The architectural PC write already strips that bit;
@@ -202,11 +204,17 @@ module arm7tdmi_top (
     wire        up_down_f;
     wire        write_back_f;
     wire        l_psr_usermode_f;
+    wire [31:0] block_wb_delta;
+    wire        user_bank_xfer;
     wire        link_f;
     wire        transf_len_f;
     wire        interrupt_f;
     wire        psr_sel_f;
     wire        set_condition_f;
+    wire        msr_write;
+    wire        pc_read_ahead;
+    wire        rotate_word_load;
+    wire [1:0]  msr_fields;
     wire        h1_f;
     wire        h2_f;
     wire        sp_f;
@@ -240,34 +248,75 @@ module arm7tdmi_top (
         else alu_carry_r <= nzcv[1];
     end
 
+    // Flags written to the CPSR (and forwarded to the next condition): the
+    // ALU's, except that logical ops keep V, and a multiply writeback (Bus B
+    // = product) keeps V, takes C from the multiplier array, and for the high
+    // word of a long multiply sets Z only if the low word (whose flags were
+    // written the cycle before) was zero too.
+    wire        mul_carry;
+    wire        mul_writeback = (Bus_B_sel == Multiplier_Lo) || (Bus_B_sel == Multiplier_Hi);
+    wire        alu_logical   = (opcode[3:1] == 3'b000) || (opcode[3:1] == 3'b100) || (opcode[3:2] == 2'b11);
+    wire [3:0]  psr_nzcv      = mul_writeback ? {nzcv[3], nzcv[2] & ((Bus_B_sel != Multiplier_Hi) | CPSR[30]), mul_carry, CPSR[28]} :
+                                alu_logical   ? {nzcv[3:1], CPSR[28]} : nzcv;
+
     always @(*) begin
         case (Bus_A_sel)
-            Rn: Bus_A = Rn_data;
+            // Thumb ADR (ADD Rd, PC, #imm) adds to Align(PC, 4).
+            Rn: Bus_A = ((Inst_decoded == THUMB_LOAD_ADDR) && (Rn_addr == 4'd15))
+                        ? {Rn_data[31:2], 2'b00} : Rn_data;
             Rs: Bus_A = Rs_data;
             default: Bus_A = Rn_data;
         endcase
     end
 
-    always @(*) begin
+    // Misaligned single-word loads return the aligned word rotated right by
+    // 8 * A[1:0] (ARM7TDMI; jsmolka arm.gba test 355). The amount is latched on
+    // the edge that captures the load data into Mem_Data_reg_in (the decoder's
+    // Data_o <= DIN), i.e. with that data access's address and size.
+    // A halfword load from an odd address (tests 408/409) returns the aligned
+    // halfword H rotated right by 8 (LDRH), or the odd byte H[15:8] sign
+    // extended (LDRSH); the memories return H in bits [15:0] (and sign-extend
+    // it themselves, which leaves bits [15:8] intact).
+    reg  [1:0]  load_rot = 2'd0;
+    reg         half_rot = 1'b0;
+    reg         half_rot_signed = 1'b0;
+    always @(posedge clk) begin
+        load_rot <= (rotate_word_load && !nMREQ && nOPC && (MAS == 2'b10)) ? A[1:0] : 2'd0;
+        half_rot <= !nMREQ && nOPC && !core_nRW && (MAS == 2'b01) && A[0];
+        half_rot_signed <= sign_f;
+    end
+    wire [63:0] load_data_twice   = {Mem_Data_reg_in, Mem_Data_reg_in};
+    wire [31:0] load_data_rotated =
+        !half_rot       ? load_data_twice[{load_rot, 3'b000} +: 32] :
+        half_rot_signed ? {{24{Mem_Data_reg_in[15]}}, Mem_Data_reg_in[15:8]} :
+                          {Mem_Data_reg_in[7:0], 16'h0000, Mem_Data_reg_in[15:8]};
+
+always @(*) begin
         case (Bus_B_sel)
             Rm: Bus_B = Rm_data;
             Immediate: Bus_B = {{8{signEx_f ? Immediate_data[23] : 1'b0}}, Immediate_data};
             Multiplier_Lo: Bus_B = Multi_result_lo;
             Multiplier_Hi: Bus_B = Multi_result_hi;
-            Data_reg_in: Bus_B = Mem_Data_reg_in;
+            Data_reg_in: Bus_B = load_data_rotated;
             default: Bus_B = 32'd0;
         endcase
     end
 
+    // The store data is latched before pc_reg advances past the fetch, so r15
+    // reads instruction + 8 here; STR/STRH/STM of PC store instruction + 12.
+    // (Thumb stores cannot name r15.)
     always @(*) begin
         case (wr_data_reg_sel)
-            1'b0: wr_data = Rs_data;
+            1'b0: wr_data = Rs_data + ((Rs_addr == 4'd15) ? 32'd4 : 32'd0);
             1'b1: wr_data = Bus_B;
         endcase
     end
 
+    // LDM/STM write the final base (Rn +- 4n) once, in their first cycle.
     always @(*) begin
-        case (pre_pos_indx_f)
+        if (Inst_decoded == BD_LS_INST)
+            writeback_addr = Rn_data + block_wb_delta;
+        else case (pre_pos_indx_f)
             1'b0: writeback_addr = Incrementer_bus;
             1'b1: writeback_addr = A;
         endcase
@@ -304,6 +353,7 @@ module arm7tdmi_top (
         .rd_a         (Rn_data),
         .rd_b         (Rm_data),
         
+        .user_bank    (user_bank_xfer),
         .rs           (Rs_addr),
         .rd_s         (Rs_data),
         
@@ -315,8 +365,11 @@ module arm7tdmi_top (
         .incrementer_wdata (Incrementer_bus),
         .pc_rdata     (PC_bus),
 
-        .nzcv         (nzcv),
+        .nzcv         (psr_nzcv),
         .set_condition_f (set_condition_f),
+        .msr_write    (msr_write),
+        .pc_read_ahead (pc_read_ahead),
+        .msr_fields   (msr_fields),
         .PSR_wr_en    (psr_wr_en),
         .PSR_rd_en    (psr_rd_en),
         .PSR_sel_f    (psr_sel_f),
@@ -394,11 +447,14 @@ module arm7tdmi_top (
     multiplier multiplier(
         .data_a             (Bus_A),
         .data_b             (Rm_data),
+        .accum              (acumulate_f ? Rn_data : 32'd0),
         .CLK                (clk),
         .Multiplier_reg_en  (multiplier_reg_en),
         .sign_f             (sign_f),
+        .long_f             (mult_long_f),
         .result_lo          (Multi_result_lo),
-        .result_hi          (Multi_result_hi)
+        .result_hi          (Multi_result_hi),
+        .carry              (mul_carry)
     );
 
     decoder decoder (
@@ -420,7 +476,7 @@ module arm7tdmi_top (
         .exception_entry    (exception_entry),
         .exception_rst      (exception_rst),
 
-        .nzcv               (nzcv),
+        .nzcv               (psr_nzcv),
         .reg_cond_field     (Alu_bus[31:28]),
 		.bx_target_thumb   (Rm_data[0]),
         .Data_o             (Mem_Data_reg_in),
@@ -474,11 +530,17 @@ module arm7tdmi_top (
         .Up_Down_f          (up_down_f),
         .Write_Back_f       (write_back_f),
         .L_PSR_UserMode_f   (l_psr_usermode_f),
+        .block_wb_delta     (block_wb_delta),
+        .user_bank_xfer     (user_bank_xfer),
         .Link_f             (link_f),
         .Transf_len_f       (transf_len_f),
         .Interrupt_f        (interrupt_f),
         .PSR_sel_f          (psr_sel_f),
         .set_condition_f    (set_condition_f),
+        .msr_write          (msr_write),
+        .pc_read_ahead      (pc_read_ahead),
+        .rotate_word_load   (rotate_word_load),
+        .msr_fields         (msr_fields),
         .H1_f               (h1_f),
         .H2_f               (h2_f),
         .SP_f               (sp_f),

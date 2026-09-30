@@ -104,6 +104,20 @@ module decoder(
 	output reg			Interrupt_f = 0,
 	output reg			PSR_sel_f = 0,
 	output reg			set_condition_f = 0,
+    output reg          msr_write = 0,
+    output reg [1:0]    msr_fields = 0, // {flags, control}; ARMv4 reserved fields ignored
+    // ARM data processing with a register-specified shift reads PC as
+    // instruction+12 (its extra Rs cycle). This core evaluates it before its
+    // fetch cycle advances pc_reg, so the reg bank adds the missing 4.
+    output wire         pc_read_ahead,
+    // Single-word loads (LDR, Thumb LDR, SWP) rotate misaligned data right by
+    // 8 * A[1:0]; block loads (LDM/POP) do not. See arm7tdmi_top.
+    output wire         rotate_word_load,
+    // LDM/STM: the base writeback value is Rn + block_wb_delta (+-4 per
+    // register, +-0x40 for an empty list), written once in the first cycle.
+    output reg  [31:0]  block_wb_delta = 0,
+    // STM^ reads, and LDM^ without r15 writes, the user-bank r8-r14.
+    output wire         user_bank_xfer,
 	output reg			H1_f = 0,
 	output reg			H2_f = 0,
 	output reg			SP_f = 0,
@@ -285,6 +299,18 @@ wire thumb_register_shift_decode = (instruct_reg[9:6] == 4'd2) ||
                                    (instruct_reg[9:6] == 4'd7);
 wire arm_register_shift_active = (Inst_decoded_o == DP) &&
                                  !instruct_dec[25] && instruct_dec[4];
+assign pc_read_ahead = arm_register_shift_active;
+assign user_bank_xfer = (Inst_decoded_o == BD_LS) && L_PSR_UserMode_f &&
+                        !(Load_f && instruct_dec[15]);
+// ARMv4 LDM/STM with an empty list transfers r15 only and moves the base by
+// 0x40; it is sequenced as a list of {r15} (instruct_dec gets bit 15).
+wire arm_empty_list = (Inst_decoded == BD_LS) && (instruct_reg[15:0] == 16'd0);
+wire [4:0] block_count = arm_empty_list ? 5'd16 : reg_list_ones;
+assign rotate_word_load = (Inst_decoded_o == SD_Swap) ||
+                          (Load_f && ((Inst_decoded_o == SD_LS)      ||
+                                      (Inst_decoded_o == LS_Reg_Off) ||
+                                      (Inst_decoded_o == LS_Imm_Off) ||
+                                      (Inst_decoded_o == SP_rel_LS)));
 wire thumb_register_shift_active = (Inst_decoded_o == Alu_OP) &&
                                     ((instruct_dec[9:6] == 4'd2) ||
                                      (instruct_dec[9:6] == 4'd3) ||
@@ -303,8 +329,14 @@ wire single_pc_prefetch = single_pc_load && (cycle_count == 5'b11111);
 wire thumb_hi_pc_write = !instruct_dec[8] && instruct_dec[7] &&
                          (instruct_dec[2:0] == 3'b111);
 
+// A data-processing Rd of R15 writes PC and refills the pipeline, except for the
+// test ops TST/TEQ/CMP/CMN (opcode 10xx), which have no destination: their Rd
+// field must not flush the pipeline (jsmolka arm.gba test 235).
+wire dp_writes_pc_reg = (instruct_reg[15:12] == 4'b1111) && (instruct_reg[24:23] != 2'b10);
+wire dp_writes_pc_dec = (instruct_dec[15:12] == 4'b1111) && (instruct_dec[24:23] != 2'b10);
+
 wire three_cycle_refill =
-    ((Inst_decoded_o == DP) && (instruct_dec[15:12] == 4'b1111)) ||
+    ((Inst_decoded_o == DP) && dp_writes_pc_dec) ||
     (Inst_decoded_o == BranchX) ||
     (Inst_decoded_o == Branch) ||
     ((Inst_decoded_o == Hi_op_BranchX) &&
@@ -373,7 +405,8 @@ wire thumb_cond_branch = (instruct_reg[15:12] == 4'b1101) && (instruct_reg[11:8]
 wire [3:0] cond = thumb_state ? (thumb_cond_branch ? instruct_reg[11:8] : 4'b1110) : instruct_reg[31:28];
 
 wire       forward_active  = PSR_wr_en & ~PSR_sel_f;
-wire [3:0] forwarded_flags = set_condition_f ? ((Rd_o == 4'b1111) ? SPSR[31:28] : nzcv) : reg_cond_field;
+wire [3:0] forwarded_flags = msr_write ? (msr_fields[1] ? reg_cond_field : CPSR[31:28]) :
+                            set_condition_f ? ((Rd_o == 4'b1111) ? SPSR[31:28] : nzcv) : reg_cond_field;
 wire [3:0] conditional_flags = forward_active ? forwarded_flags : CPSR[31:28];
 
 always @* begin
@@ -569,6 +602,8 @@ always @(posedge CLK) begin
 		Interrupt_f		 <= 0;
 		PSR_sel_f		 <= 0;
 		set_condition_f  <= 0;
+        msr_write <= 0;
+        msr_fields <= 0;
 		H1_f			 <= 0;
 		H2_f			 <= 0;
 		SP_f			 <= 0;
@@ -645,7 +680,7 @@ always @(posedge CLK) begin
 	    Imm_o        <= {19'b0, exception_type_w, 2'b00};
 	end else if (~pipeline_halt_r && ~special_flow[1]) begin
 		Inst_decoded_o	<= Inst_decoded;
-		instruct_dec	<= instruct_reg;
+		instruct_dec	<= arm_empty_list ? (instruct_reg | 32'h00008000) : instruct_reg;
 
 		Imm_Operand_f	 <= 0;
 		Acumulate_f		 <= 0;
@@ -663,6 +698,8 @@ always @(posedge CLK) begin
 		Interrupt_f		 <= 0;
 		PSR_sel_f		 <= 0;
 		set_condition_f  <= 0;
+        msr_write <= 0;
+        msr_fields <= 0;
 		H1_f			 <= 0;
 		H2_f			 <= 0;
 		SP_f			 <= 0;
@@ -718,7 +755,7 @@ always @(posedge CLK) begin
 			case (Inst_decoded)
 			// ARM Instructions
 				DP: begin
-					if (instruct_reg[15:12] == 15) begin
+					if (dp_writes_pc_reg) begin
 						cycle_count <= arm_register_shift_decode ? 4'b1111 : 3'b111;
 						cycles_types <= arm_register_shift_decode ? {S,S,N,I} : {S,S,N};
 					end else if (arm_register_shift_decode) begin
@@ -739,7 +776,7 @@ always @(posedge CLK) begin
 									   (instruct_reg[24:21] == TST || instruct_reg[24:21] == TEQ || instruct_reg[24:21] == CMP || instruct_reg[24:21] == CMN) ? 1'b0 : 1'b1;
 					B_shifter_en	<= 1;
 					Bus_B_sel		<= instruct_reg[25] ? Immediate : Rm;
-						Addr_reg_sel	<= (instruct_reg[15:12] == 4'b1111 &&
+						Addr_reg_sel	<= (dp_writes_pc_reg &&
 						                    !arm_register_shift_decode)
 						                ? ALU_bus : Incrementer_bus;
 					PSR_wr_en 		<= arm_register_shift_decode ? 1'b0 : instruct_reg[20];
@@ -764,7 +801,8 @@ always @(posedge CLK) begin
 				MSR: begin
 					Imm_Operand_f	<= instruct_reg[25];
 					PSR_sel_f		<= instruct_reg[22];
-					set_condition_f <= !instruct_reg[16];
+					msr_write <= 1;
+                    msr_fields <= {instruct_reg[19], instruct_reg[16]};
 	
 					B_shifter_en	<= 1;
 					Bus_B_sel		<= instruct_reg[25] ? Immediate : Rm;
@@ -939,21 +977,32 @@ always @(posedge CLK) begin
 	    			Imm_o        <= {19'b0, 3'd1, 2'b00};
 				end
 				BD_LS: begin
-					cycle_count		<=	(instruct_reg[20] ? (instruct_reg[15] ? 4'b1111 : 4'b0011) : 1'b1) << reg_list_ones | ((8'b0 | 1'b1) << reg_list_ones)-1'b1;
-					cycles_types	<=	(instruct_reg[20] && instruct_reg[15]) ? {S,N,N,I} : {N,opcode_first_cycle};
+					// Like the ARM7TDMI, every mode transfers the lowest register
+					// at the lowest address and counts up: DA/DB start at
+					// Rn - 4n (+4 for DA). The base is written back once, with
+					// its final value, at the end of this first cycle; that is
+					// when the first (lowest) register's store data is latched,
+					// so an STM stores the old base only if Rn is lowest in the
+					// list, and later LDM data overrides the writeback.
+					cycle_count		<=	(instruct_reg[20] ? ((instruct_reg[15] || arm_empty_list) ? 4'b1111 : 4'b0011) : 1'b1) << (arm_empty_list ? 5'd1 : reg_list_ones) |
+										((8'b0 | 1'b1) << (arm_empty_list ? 5'd1 : reg_list_ones))-1'b1;
+					cycles_types	<=	(instruct_reg[20] && (instruct_reg[15] || arm_empty_list)) ? {S,N,N,I} : {N,opcode_first_cycle};
 
 					opcode_o		<= instruct_reg[23] ? ADD : SUB; // Rn +- Imm (Offset)
 					Load_f			<= instruct_reg[20];
 					Pre_Pos_Indx_f	<= instruct_reg[24];
-					Up_Down_f		<= instruct_reg[23];
+					Up_Down_f		<= 1'b1;
 					Write_Back_f	<= instruct_reg[21];
+					Writeback_en	<= instruct_reg[21];
+					block_wb_delta	<= instruct_reg[23] ? {25'd0, block_count, 2'b00} : -{25'd0, block_count, 2'b00};
 					L_PSR_UserMode_f<= instruct_reg[22];
+					// LDM^ with r15 restores CPSR from SPSR on the r15 write.
+					set_condition_f	<= instruct_reg[22] && instruct_reg[20] && (instruct_reg[15] || arm_empty_list);
 					wait_f			<= 1;
 
-					// Add/Sub Rn +- Offset into Addr register if pre indexing. The sum is always written into a Writeback_reg.
-					// If post indexing, Addr register receives Rn through PC_bus
+					// First address: IA Rn, IB Rn + 4, DA Rn - 4n + 4, DB Rn - 4n.
 					Wr_Data_reg_en	<= ~instruct_reg[20];
-					Addr_reg_sel	<= instruct_reg[24] ? ALU_bus : Rn_bus; // Addr_reg, if post indexing, receives Rn
+					Addr_reg_sel	<= (instruct_reg[24] || !instruct_reg[23]) ? ALU_bus : Rn_bus;
 					Bus_A_sel 		<= Rn;
 					Bus_B_sel 		<= Immediate;
 					Wr_Data_reg_sel <= Reg_Bank;
@@ -961,7 +1010,8 @@ always @(posedge CLK) begin
 					Rd_o			<= i0[3:0];
 					Rn_o			<= instruct_reg[19:16];
 					Rs_o			<= i0[3:0];
-					Imm_o			<= 24'd4;
+					Imm_o			<= instruct_reg[23] ? 24'd4 :
+									   {17'd0, block_count, 2'b00} - (instruct_reg[24] ? 24'd0 : 24'd4);
 					register_list	<= instruct_reg[20] ? i0 : i0 >> 4;
 				end
 				Branch: begin
@@ -1496,7 +1546,7 @@ always @(posedge CLK) begin
 						                instruct_dec[24:21] == CMP ||
 						                instruct_dec[24:21] == CMN) ? 1'b0 : 1'b1;
 						PSR_wr_en <= instruct_dec[20];
-						Addr_reg_sel <= (instruct_dec[15:12] == 4'b1111)
+						Addr_reg_sel <= dp_writes_pc_dec
 						                ? ALU_bus : Incrementer_bus;
 					end else begin
 						Reg_bank_en <= 0;
@@ -1618,12 +1668,22 @@ always @(posedge CLK) begin
 				data_abort_pending <= ~ABORT_r;
 				if (instruct_dec[15:12] == 4'b1111 && Load_f) begin
 					case (cycle_count[4:0])
+						5'b11111: begin
+							// Base writeback (Rn +- offset, still on the ALU) during
+							// the data cycle, as a normal load does.
+							Reg_bank_en <= Pre_Pos_Indx_f ? (Write_Back_f ? 1'b1 : 1'b0) : 1'b1;
+							Rd_o <= Rn_o;
+						end
 						5'b01111: begin
 							opcode_o <= MOV; // Mov Rd <- Data_reg_in
 							Writeback_en <= 0;
 							Reg_bank_en  <= 1;
 							B_shifter_en <= 0;					
 							Bus_B_sel <= Data_reg_in;
+							Rd_o <= Rs_o; // r15
+							// The loaded PC (MOV result) is the refill address. A
+							// post-indexed load still had Rn_bus selected here.
+							Addr_reg_sel <= ALU_bus;
 						end
 						5'b00111: begin
 							// Load pipeline with new instructions after branch
@@ -1665,7 +1725,9 @@ always @(posedge CLK) begin
 				end
 			end
 			BD_LS: begin
-				Writeback_en <= Write_Back_f ? 1'b1 : 1'b0;
+				// The base was written back in the first cycle (see decode).
+				Writeback_en <= 1'b0;
+				PSR_wr_en <= 1'b0;
 				Addr_reg_sel <= Incrementer_bus;
 				increment_sel <= Address_reg;
 				wait_f <= 0;
@@ -1677,6 +1739,7 @@ always @(posedge CLK) begin
 					Bus_B_sel <= Data_reg_in;
 					Rd_o <= register_list[3:0];
 					register_list <= register_list >> 4;
+					PSR_wr_en <= L_PSR_UserMode_f && (register_list[3:0] == 4'd15);
 				end else if (~Load_f) begin
 					Rs_o <= register_list[3:0];
 					register_list <= register_list >> 4;
@@ -1684,6 +1747,8 @@ always @(posedge CLK) begin
 				end
 
 				if (cycle_count[4:3] == 2'b01 && instruct_dec[15] && Load_f) begin
+					// Lists run in ascending order, so PC is loaded last and the
+					// target is on the ALU now.
 					Addr_reg_sel <= ALU_bus;
 				end else if ((cycle_count[3:2] == 2'b01) && Load_f) begin
 					if (instruct_dec[15] && Load_f) increment_sel <= PC;
@@ -1692,8 +1757,7 @@ always @(posedge CLK) begin
 					Wr_Data_reg_en <= 0;
 				end else if (cycle_count[2:1] == 2'b01) begin
 					core_nRW <= Load_f ? 1'b0 : 1'b1;
-					Reg_bank_en <= Load_f ? (instruct_dec[15] ? 1'b0 : 1'b1) : Write_Back_f;
-					if (!Load_f) Rd_o <= Rn_o;
+					Reg_bank_en <= Load_f ? (instruct_dec[15] ? 1'b0 : 1'b1) : 1'b0;
 					Writeback_en <= 0;
 					Wr_Data_reg_en <= 0;
 					Addr_reg_sel <= Incrementer_bus;
@@ -2026,24 +2090,25 @@ assign	pc_we = !exception_take &&
 					((Addr_reg_sel == Incrementer_bus && increment_sel == PC &&
 					  Addr_reg_en));
 
+// ARM LDM/STM lists are always sequenced lowest register first (see BD_LS).
 always @(*) begin
 	if (~thumb_state) begin
-		i15 = instruct_reg[23] ? (instruct_reg[15] ?  4'd15 : 4'd0) : 4'd0;
-		i14 = instruct_reg[23] ? (instruct_reg[14] ? {i15, 4'd14} : i15) : (instruct_reg[1]  ? {i15, 4'd1}  : i15);
-		i13 = instruct_reg[23] ? (instruct_reg[13] ? {i14, 4'd13} : i14) : (instruct_reg[2]  ? {i14, 4'd2}  : i14);
-		i12 = instruct_reg[23] ? (instruct_reg[12] ? {i13, 4'd12} : i13) : (instruct_reg[3]  ? {i13, 4'd3}  : i13);
-		i11 = instruct_reg[23] ? (instruct_reg[11] ? {i12, 4'd11} : i12) : (instruct_reg[4]  ? {i12, 4'd4}  : i12);
-		i10 = instruct_reg[23] ? (instruct_reg[10] ? {i11, 4'd10} : i11) : (instruct_reg[5]  ? {i11, 4'd5}  : i11);
-		i9  = instruct_reg[23] ? (instruct_reg[9]  ? {i10, 4'd9}  : i10) : (instruct_reg[6]  ? {i10, 4'd6}  : i10);
-		i8  = instruct_reg[23] ? (instruct_reg[8]  ? {i9,  4'd8}  : i9)  : (instruct_reg[7]  ? {i9,  4'd7}  : i9);
-		i7  = instruct_reg[23] ? (instruct_reg[7]  ? {i8,  4'd7}  : i8)  : (instruct_reg[8]  ? {i8,  4'd8}  : i8);
-		i6  = instruct_reg[23] ? (instruct_reg[6]  ? {i7,  4'd6}  : i7)  : (instruct_reg[9]  ? {i7,  4'd9}  : i7);
-		i5  = instruct_reg[23] ? (instruct_reg[5]  ? {i6,  4'd5}  : i6)  : (instruct_reg[10] ? {i6,  4'd10} : i6);
-		i4  = instruct_reg[23] ? (instruct_reg[4]  ? {i5,  4'd4}  : i5)  : (instruct_reg[11] ? {i5,  4'd11} : i5);
-		i3  = instruct_reg[23] ? (instruct_reg[3]  ? {i4,  4'd3}  : i4)  : (instruct_reg[12] ? {i4,  4'd12} : i4);
-		i2  = instruct_reg[23] ? (instruct_reg[2]  ? {i3,  4'd2}  : i3)  : (instruct_reg[13] ? {i3,  4'd13} : i3);
-		i1  = instruct_reg[23] ? (instruct_reg[1]  ? {i2,  4'd1}  : i2)  : (instruct_reg[14] ? {i2,  4'd14} : i2);
-		i0  = instruct_reg[23] ? (instruct_reg[0]  ? {i1,  4'd0}  : i1)  : (instruct_reg[15] ? {i1,  4'd15} : i1);
+		i15 = ((instruct_reg[15] || arm_empty_list) ?  4'd15 : 4'd0);
+		i14 = (instruct_reg[14] ? {i15, 4'd14} : i15);
+		i13 = (instruct_reg[13] ? {i14, 4'd13} : i14);
+		i12 = (instruct_reg[12] ? {i13, 4'd12} : i13);
+		i11 = (instruct_reg[11] ? {i12, 4'd11} : i12);
+		i10 = (instruct_reg[10] ? {i11, 4'd10} : i11);
+		i9  = (instruct_reg[9]  ? {i10, 4'd9}  : i10);
+		i8  = (instruct_reg[8]  ? {i9,  4'd8}  : i9);
+		i7  = (instruct_reg[7]  ? {i8,  4'd7}  : i8);
+		i6  = (instruct_reg[6]  ? {i7,  4'd6}  : i7);
+		i5  = (instruct_reg[5]  ? {i6,  4'd5}  : i6);
+		i4  = (instruct_reg[4]  ? {i5,  4'd4}  : i5);
+		i3  = (instruct_reg[3]  ? {i4,  4'd3}  : i4);
+		i2  = (instruct_reg[2]  ? {i3,  4'd2}  : i3);
+		i1  = (instruct_reg[1]  ? {i2,  4'd1}  : i2);
+		i0  = (instruct_reg[0]  ? {i1,  4'd0}  : i1);
 	end else begin
 		// THUMB register list: bits[7:0] = R0..R7. For Push/Pop (Format 14, bits[15:12]=1011),
 		// bit 8 (R) optionally adds LR (PUSH, L=0 -> r14) or PC (POP, L=1 -> r15) at the END.

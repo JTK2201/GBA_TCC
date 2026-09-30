@@ -27,8 +27,22 @@ reg  signed [31:-32] intermediate = 0;
 wire [7:0] shift;
 wire special;
 
-assign shift = Imm_Operand_f ? (shift_data[3:0] << 1) : (shift_data[0] ? Rs_shift_ammount : shift_data[7:3]);
+// Register-specified shift (shift_data[0]); ROR by register uses the amount
+// modulo 32, with a nonzero multiple of 32 rotating by 0 but setting C = bit 31.
+wire reg_shift = ~Imm_Operand_f && shift_data[0];
+wire reg_ror   = reg_shift && (shift_data[2:1] == 2'b11);
+assign shift = Imm_Operand_f ? (shift_data[3:0] << 1) :
+               reg_shift     ? (reg_ror ? {3'b0, Rs_shift_ammount[4:0]} : Rs_shift_ammount) :
+                               shift_data[7:3];
 assign special = ~shift_data[0] && (shift_data[7:3] == 5'b0);
+
+// No shift at all leaves C unchanged (ARM ARM 5.1): a rotated immediate with
+// rotate 0, a register shift by 0, and the immediate LSL #0 (a plain MOV).
+// The data path already passes the operand through unchanged in these cases.
+wire keep_carry = Imm_Operand_f ? (shift_data[3:0] == 4'd0) :
+                  reg_shift     ? (Rs_shift_ammount == 8'd0) :
+                                  (shift_data[2:1] == 2'b00) && (shift_data[7:3] == 5'b0);
+wire ror_by_32  = reg_ror && (Rs_shift_ammount != 8'd0) && (Rs_shift_ammount[4:0] == 5'd0);
 
 assign intermediate2 = {data_i, 32'd0};
 
@@ -65,6 +79,8 @@ always @(*) begin
 end
 
 assign data_o  = B_shifter_en ? result[31:0] : data_i;
-assign carry_o = Imm_Operand_f ? result[-1] : ((shift_data[2:1] == 2'b00) ? result[32] : result[-1]);
+assign carry_o = keep_carry    ? carry_i    :
+                 ror_by_32     ? data_i[31] :
+                 Imm_Operand_f ? result[-1] : ((shift_data[2:1] == 2'b00) ? result[32] : result[-1]);
 
 endmodule

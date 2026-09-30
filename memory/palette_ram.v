@@ -47,7 +47,9 @@ module palette_ram (
 
     reg word_high_beat = 1'b0;
 
-    wire cpu_beat_grant = cpu_grant && !misalign_comb;
+    // Misaligned halfword/word requests use the aligned address (the index
+    // drops the low bits) and must not stall; misalign_comb is informational.
+    wire cpu_beat_grant = cpu_grant;
     wire word_low_grant =
         cpu_beat_grant && (size == SIZE_WORD) && !word_high_beat;
     wire word_high_grant =
@@ -157,7 +159,6 @@ module palette_ram (
     assign ready =
         !cpu_request ? 1'b1
       : ppu_request ? 1'b0
-      : misalign_comb ? 1'b0
       : (size == SIZE_WORD) ? word_high_beat
       : 1'b1;
 

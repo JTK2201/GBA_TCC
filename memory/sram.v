@@ -69,8 +69,13 @@ module sram #(
     // -------------------------------------------------------------------------
     //  Alignment check (combinational)
     // -------------------------------------------------------------------------
+    // The GBA ignores the low address bits of halfword/word accesses: they go
+    // to the aligned address (byteena and word_addr already drop those bits),
+    // and the ARM core rotates misaligned load data itself. misalign_fault is
+    // informational only; a misaligned access must not stall or be dropped
+    // (jsmolka arm.gba test 354 hung the CPU here).
     wire misalign_comb = (((size == SIZE_HALF) && addr[0]) || ((size == SIZE_WORD) && |addr[1:0])) && (we||rden);
-    assign ready = ~misalign_comb;
+    assign ready = 1'b1;
 
     // -------------------------------------------------------------------------
     //  Byte-enable generation
@@ -107,8 +112,8 @@ module sram #(
         endcase
     end
 
-    // Effective write enable: suppress on misalignment
-    wire write_en = we & ~misalign_comb;
+    // Misaligned writes commit to the aligned address (see above).
+    wire write_en = we;
 
     // =========================================================================
     //  M10K-INFERABLE MEMORY BLOCK

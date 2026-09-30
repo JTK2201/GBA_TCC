@@ -55,7 +55,7 @@ module io_registers (
     input  wire        reset_n,
 
     // ---------------- CPU bus ----------------
-    input  wire [11:0] addr,           // byte address within the IO aperture
+    input  wire [15:0] addr,           // byte address within the IO aperture (64 KiB)
     input  wire [31:0] wdata,
     input  wire [31:0] open_bus_i,
     input  wire        system_write_enable_i,
@@ -314,7 +314,9 @@ module io_registers (
     wire [1:0] byte_lane = addr[1:0];
 
     wire misalign_comb = (((size == 2'b01) && addr[0]) || ((size == 2'b10) && |addr[1:0])) && (we||rden);
-    assign ready = ~misalign_comb;
+    // Misaligned accesses go to the aligned register (the GBA ignores the low
+    // address bits); they must not stall (mGBA suite, jsmolka arm.gba).
+    assign ready = 1'b1;
 
     reg [3:0] byteena;
     always @(*) begin
@@ -344,10 +346,12 @@ module io_registers (
         endcase
     end
 
-    wire standard_io = addr[11:10] == 2'b00;
-    wire write_en = we & ~misalign_comb & standard_io;
-    wire writes_internal_control = we & ~misalign_comb &&
-                                   (addr[11:2] == 10'h200);
+    // Registers exist only at 0x04000000-0x040003FF; the internal memory
+    // control word repeats at 0x04000800 in every 64 KiB.
+    wire standard_io = addr[15:10] == 6'd0;
+    wire write_en = we & standard_io;
+    wire writes_internal_control = we &&
+                                   (addr[15:2] == 14'h0200);
 
     // -------------------------------------------------------------------------
     //  Per-halfword write/clear masks ("which bytes are being written this
@@ -534,7 +538,7 @@ module io_registers (
     reg       misalign_q;
     reg       we_q;
     reg [8:0] hw_idx_lo_q, hw_idx_hi_q;
-    reg [11:0] addr_q;
+    reg [15:0] addr_q;
     reg [31:0] open_bus_q;
 
     always @(posedge clk) begin
@@ -608,17 +612,60 @@ module io_registers (
         end
     endfunction
 
-    function automatic write_only_halfword;
+    // How a halfword reads back (GBATEK, the mGBA suite's I/O read table and
+    // NanoBoyAdvance): {open bus, zero, readable-bit mask}. Write-only and
+    // unused halfwords read the CPU open bus; a few unused ones read 0.
+    // In the serial/JOY block only 0x136/0x142/0x15A (read 0) and KEYCNT
+    // (mask) are classified; the SIO/JOY registers read back what was written.
+    function automatic [17:0] read_class;
         input [8:0] idx;
+        reg [9:0] a;
         begin
-            write_only_halfword =
-                ((idx >= HW_BG0HOFS) && (idx <= HW_BG3Y_H)) ||
-                ((idx >= HW_WIN0H) && (idx <= HW_WIN1V)) ||
-                ((idx >= HW_FIFO_A_L) && (idx <= HW_FIFO_B_H)) ||
-                ((idx >= HW_DMA0SAD_L) && (idx <= HW_DMA0CNT_L)) ||
-                ((idx >= HW_DMA1SAD_L) && (idx <= HW_DMA1CNT_L)) ||
-                ((idx >= HW_DMA2SAD_L) && (idx <= HW_DMA2CNT_L)) ||
-                ((idx >= HW_DMA3SAD_L) && (idx <= HW_DMA3CNT_L));
+            a = {idx, 1'b0};
+            read_class = {2'b00, 16'hFFFF};
+            if ((a >= 10'h010 && a <= 10'h046) || a == 10'h04C || a == 10'h04E ||
+                (a >= 10'h054 && a <= 10'h05E) || a == 10'h08C || a == 10'h08E ||
+                (a >= 10'h0A0 && a <= 10'h0B6) || (a >= 10'h0BC && a <= 10'h0C2) ||
+                (a >= 10'h0C8 && a <= 10'h0CE) || (a >= 10'h0D4 && a <= 10'h0DA) ||
+                (a >= 10'h0E0 && a <= 10'h0FE) || (a >= 10'h110 && a <= 10'h11E) ||
+                (a >= 10'h15C && a <= 10'h1FE) || (a >= 10'h20C && a <= 10'h2FE) ||
+                (a >= 10'h304))
+                read_class = {2'b10, 16'h0000};
+            else case (a)
+                10'h066, 10'h06A, 10'h06E, 10'h076, 10'h07A, 10'h07E, 10'h086, 10'h08A,
+                10'h0B8, 10'h0C4, 10'h0D0, 10'h0DC,
+                10'h136, 10'h142, 10'h15A, 10'h206, 10'h20A, 10'h302:
+                         read_class = {2'b01, 16'h0000};
+                10'h002: read_class = {2'b00, 16'h0001};   // GREENSWAP
+                10'h008, 10'h00A:
+                         read_class = {2'b00, 16'hDFFF};   // BG0CNT, BG1CNT
+                10'h048, 10'h04A:
+                         read_class = {2'b00, 16'h3F3F};   // WININ, WINOUT
+                10'h050: read_class = {2'b00, 16'h3FFF};   // BLDCNT
+                10'h052: read_class = {2'b00, 16'h1F1F};   // BLDALPHA
+                10'h060: read_class = {2'b00, 16'h007F};   // SOUND1CNT_L
+                10'h062: read_class = {2'b00, 16'hFFC0};   // SOUND1CNT_H
+                10'h064: read_class = {2'b00, 16'h4000};   // SOUND1CNT_X
+                10'h068: read_class = {2'b00, 16'hFFC0};   // SOUND2CNT_L
+                10'h06C: read_class = {2'b00, 16'h4000};   // SOUND2CNT_H
+                10'h070: read_class = {2'b00, 16'h00E0};   // SOUND3CNT_L
+                10'h072: read_class = {2'b00, 16'hE000};   // SOUND3CNT_H
+                10'h074: read_class = {2'b00, 16'h4000};   // SOUND3CNT_X
+                10'h078: read_class = {2'b00, 16'hFF00};   // SOUND4CNT_L
+                10'h07C: read_class = {2'b00, 16'h40FF};   // SOUND4CNT_H
+                10'h080: read_class = {2'b00, 16'hFF77};   // SOUNDCNT_L
+                10'h082: read_class = {2'b00, 16'h770F};   // SOUNDCNT_H
+                10'h084: read_class = {2'b00, 16'h008F};   // SOUNDCNT_X
+                10'h088: read_class = {2'b00, 16'hC3FE};   // SOUNDBIAS
+                10'h0BA, 10'h0C6, 10'h0D2:
+                         read_class = {2'b00, 16'hF7E0};   // DMA0-2CNT_H
+                10'h0DE: read_class = {2'b00, 16'hFFE0};   // DMA3CNT_H
+                10'h132: read_class = {2'b00, 16'hC3FF};   // KEYCNT
+                10'h200: read_class = {2'b00, 16'h3FFF};   // IE
+                10'h204: read_class = {2'b00, 16'h5FFF};   // WAITCNT
+                10'h208: read_class = {2'b00, 16'h0001};   // IME
+                default: ;
+            endcase
         end
     endfunction
 
@@ -636,14 +683,14 @@ module io_registers (
         tm0_count_i, tm0_control_i, tm1_count_i, tm1_control_i,
         tm2_count_i, tm2_control_i, tm3_count_i, tm3_control_i, postflg_r
     );
-    wire [15:0] rd_lo_q = write_only_halfword(hw_idx_lo_q)
-                          ? open_bus_q[15:0] : rd_lo_base;
-    wire [15:0] rd_hi_q = write_only_halfword(hw_idx_hi_q)
-                          ? open_bus_q[31:16] : rd_hi_base;
+    wire [17:0] class_lo = read_class(hw_idx_lo_q);
+    wire [17:0] class_hi = read_class(hw_idx_hi_q);
+    wire [15:0] rd_lo_q = class_lo[17] ? open_bus_q[15:0]  : (rd_lo_base & class_lo[15:0]);
+    wire [15:0] rd_hi_q = class_hi[17] ? open_bus_q[31:16] : (rd_hi_base & class_hi[15:0]);
     wire [31:0] normal_rd_word = {rd_hi_q, rd_lo_q};
-    wire [31:0] rd_word = (addr_q[11:2] == 10'h200)
+    wire [31:0] rd_word = (addr_q[15:2] == 14'h0200)
                           ? internal_mem_control
-                          : (addr_q[11:10] == 2'b00)
+                          : (addr_q[15:10] == 6'd0)
                           ? normal_rd_word : open_bus_q;
 
     // ARM-style size + sign extension on the registered data

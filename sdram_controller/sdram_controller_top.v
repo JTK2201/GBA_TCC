@@ -52,8 +52,10 @@ wire is_byte    = (MAS == 2'b00);
 wire is_word    = MAS[1];            // MAS: 10=word, 01=half, 00=byte
 
 wire        access   = rd_en || wr_en;
-reg  [29:0] acc_q = 0;
-wire [29:0] acc      = {addr, rd_en, wr_en};
+reg  [31:0] acc_q = 0;
+// MAS is part of the beat: after a Thumb->ARM BX the core re-presents the
+// same address as a word fetch; without it the halfword result was reused.
+wire [31:0] acc      = {addr, MAS, rd_en, wr_en};
 wire        new_beat = access && (acc != acc_q);
 always @(posedge clock) acc_q <= acc;
 
@@ -89,9 +91,15 @@ wire beat_start    = new_beat && !beat_seen;
 wire rd_start_fast = beat_start && rd_en;
 wire wr_start_fast = beat_start && wr_en;
 
-wire [24:0] mapped_addr = is_ewram   ? {8'b0, addr[17:1]} :
-                          is_cartram ? {2'b01, 8'b0, addr[15:1]} :
-                                       {1'b1, addr[24:1]};
+// Cart RAM takes a 17-bit halfword index: cart_flash (gba_rev0) zeroes
+// addr[17:16] for SRAM (64 KiB, mirrored) and uses the full index for FLASH1M,
+// which stores one flash byte per halfword with its erase tag.
+// A word access ignores addr[1:0] (the ARM core rotates misaligned load data
+// itself), so its two half-beats start at the aligned halfword.
+wire [24:1] haddr = {addr[24:2], addr[1] & ~is_word};
+wire [24:0] mapped_addr = is_ewram   ? {8'b0, haddr[17:1]} :
+                          is_cartram ? {2'b01, 6'b0, haddr[17:1]} :
+                                       {1'b1, haddr[24:1]};
 wire [31:0] mapped_wr_data = is_byte
                            ? {16'b0, {2{wr_data[7:0]}}}
                            : wr_data;

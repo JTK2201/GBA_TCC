@@ -45,10 +45,12 @@ module gba_ram_w16_dualport #(
         && cpu_request;
 
     // A blocked request is removed by the VRAM arbiter. Hold the current word
-    // beat until that request is presented again.
+    // beat until that request is presented again. Misaligned halfword/word
+    // accesses use the aligned address (halfword_addr drops the low bits) and
+    // must not stall: misalign_comb only feeds the informational fault flag.
     reg word_high_beat = 1'b0;
     always @(posedge clk) begin
-        if (cpu_request && !misalign_comb) begin
+        if (cpu_request) begin
             if (size == SIZE_WORD)
                 word_high_beat <= !word_high_beat;
             else
@@ -58,7 +60,7 @@ module gba_ram_w16_dualport #(
 
     wire word_low_stall =
         cpu_request && (size == SIZE_WORD) && !word_high_beat;
-    assign ready = !misalign_comb && !word_low_stall;
+    assign ready = !word_low_stall;
 
     wire [DEPTH_POW2-1:0] halfword_addr =
         (size == SIZE_WORD)
@@ -93,7 +95,7 @@ module gba_ram_w16_dualport #(
         .addr_a    (halfword_addr),
         .byteena_a (byteena),
         .data_a    (wdata_shifted),
-        .wren_a    (we && !misalign_comb),
+        .wren_a    (we),
         .rden_a    (rden),
         .q_a       (read_data),
         .addr_b    (ppu_addr),
