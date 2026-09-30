@@ -23,7 +23,7 @@ module lcd_initializer #(
     reg CSX_r = 1;
     reg DCX_r = 1;
     reg WRX_r = 1;
-    reg nRST_r = 0;
+    reg nRST_r = 1;
     reg [7:0] cmd_r   = 8'b0;
     reg [7:0] param_r = 8'b0;
 
