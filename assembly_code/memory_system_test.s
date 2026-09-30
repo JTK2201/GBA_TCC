@@ -10,9 +10,9 @@
 @
 @ Conformance and loader scope:
 @   Internal memory and I/O checks follow GBA-visible behavior. The FPGA PAK_ROM
-@   and Cart RAM apertures are intentional writable preload targets for a future
+@   aperture is an intentional writable preload target for a future
 @   microSD loader, so their tests follow the implemented storage adapters:
-@   16-bit SDRAM beats for PAK_ROM and multi-byte assembly over 8-bit Cart RAM.
+@   16-bit SDRAM beats for PAK_ROM and byte replication on 8-bit Cart SRAM.
 @   Cartridge protocols, wait-state cycle counts, and open-bus behavior are
 @   outside this diagnostic.
 @
@@ -391,8 +391,8 @@ phase_io:
 
 @ ==============================================================================
 @ PHASE 5 - Cart SRAM byte port and mirrors
-@ Baseline byte and mirror behavior for the writable Cart RAM preload aperture.
-@ Loader-facing halfword/word assembly is checked separately in phase 8.
+@ Byte and mirror behavior for the 32 KiB Cart SRAM.
+@ Wide-access byte selection and replication are checked separately in phase 8.
 @ ==============================================================================
 phase_cart:
     MOV     R7, #5
@@ -550,8 +550,8 @@ phase_dma:
 @ PHASE 8 - split transfers through narrow memory adapters
 @ EWRAM supports byte lanes and splits words into two halfword bus beats.
 @ Palette RAM and VRAM support 32-bit CPU accesses as two halfwords. The
-@ loader-facing PAK_ROM and Cart RAM apertures deliberately assemble wider
-@ accesses over their 16-bit and 8-bit storage ports.
+@ loader-facing PAK_ROM aperture assembles words from 16-bit beats;
+@ Cart SRAM selects one byte on writes and replicates one byte on reads.
 @ ==============================================================================
 phase_w16_access:
     MOV     R7, #8
@@ -594,7 +594,7 @@ phase_w16_access:
     LOADH   R1, 0x99AA
     CHECK_EQ 0x05, R5
 
-    MOV     R4, #0x0E000000      @ Cart RAM halfword assembly.
+    MOV     R4, #0x0E000000      @ Cart SRAM STRH touches only its addressed byte.
     ADD     R5, R4, #0xC0
     MOV     R1, #0
     STRB    R1, [R5]
@@ -605,7 +605,7 @@ phase_w16_access:
     MOV     R1, #0x5A
     CHECK_EQ 0x06, R5
     LDRB    R2, [R5, #1]
-    MOV     R1, #0xA5
+    MOV     R1, #0     @ Adjacent byte retains the explicitly seeded value.
     CHECK_EQ 0x07, R5
 
 @ ---- narrow-port multi-beat load assembly ------------------------------------
@@ -625,28 +625,28 @@ phase_w16_access:
     LOADW   R1, 0x89, 0xAB, 0xCD, 0xEF
     CHECK_EQ 0x09, R4
 
-    MOV     R4, #0x0E000000      @ Cart RAM word uses four byte beats.
+    MOV     R4, #0x0E000000      @ Cart SRAM word replicates the addressed byte.
     ADD     R4, R4, #0x100
     LOADW   R1, 0x89, 0xAB, 0xCD, 0xEF
     STR     R1, [R4]
     LDR     R2, [R4]
-    LOADW   R1, 0x89, 0xAB, 0xCD, 0xEF
+    LOADW   R1, 0xEF, 0xEF, 0xEF, 0xEF
     CHECK_EQ 0x0A, R4
 
-    MOV     R4, #0x0E000000      @ Cart RAM halfword uses two byte beats.
+    MOV     R4, #0x0E000000      @ Cart SRAM halfword replicates the addressed byte.
     ADD     R4, R4, #0x110
     LOADH   R1, 0xBEEF
     STRH    R1, [R4]
     LDRH    R2, [R4]
-    LOADH   R1, 0xBEEF
+    LOADH   R1, 0xEFEF
     CHECK_EQ 0x0B, R4
 
-    MOV     R4, #0x0E000000      @ Cart RAM signed halfword assembly.
+    MOV     R4, #0x0E000000      @ Cart SRAM replicated halfword is sign-extended.
     ADD     R4, R4, #0x118
     LOADH   R1, 0x80F0
     STRH    R1, [R4]
     LDRSH   R2, [R4]
-    LOADSH  R1, 0x80F0
+    LOADSH  R1, 0xF0F0
     CHECK_EQ 0x0C, R4
 
 @ ==============================================================================
