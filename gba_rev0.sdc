@@ -130,6 +130,8 @@ set_output_delay -min -clock clk_vga -1.485 [get_ports VGA_BLANK]
 set_false_path -from [get_pins {pll|pll_inst|altera_pll_i|general[0].gpll~FRACTIONAL_PLL|lock}] -to [all_registers]
 set_false_path -from [get_ports {SW[*]}]       -to [all_registers]
 set_false_path -from [get_ports {KEY[*]}]      -to [all_registers]
+# D-pad push-buttons (asynchronous; two-flop synchronizer dpad_meta_n in gba_rev0.v)
+set_false_path -from [get_ports {GPIO_1[32] GPIO_1[33] GPIO_1[34] GPIO_1[35]}] -to [all_registers]
 
 set hex_ports [get_ports {HEX0[*] HEX1[*] HEX2[*] HEX3[*] HEX4[*] HEX5[*]}]
 set_false_path -to $hex_ports
@@ -186,6 +188,26 @@ set_output_delay -clock $lcd_out_clock -max 11.0 $lcd_out_ports
 set_output_delay -clock $lcd_out_clock -min -1.0 $lcd_out_ports
 set_multicycle_path -setup 2 -to $lcd_out_ports
 set_multicycle_path -hold  1 -to $lcd_out_ports
+
+#**************************************************************
+# microSD loader SPI timing (only present when USE_SDCARD_LOADER = 1)
+#   GPIO_1[0]=CS, [1]=SCK, [2]=MOSI (outputs), [3]=MISO (input)
+#**************************************************************
+# All four are registered in sd_spi_phy/sd_spi_ctrl on clock_n (PLL general[3]).
+# At DIV_FAST = 0 SCK is clock_n/2: MOSI changes on the clock_n edge that drops
+# SCK and is sampled by the card one full clock_n period later, so the outputs are
+# a sanity check like the LCD bus. MISO is the real constraint: the card changes it
+# after it sees SCK fall (driven by clock_n edge k), and the PHY samples it at edge
+# k+1. The input delay therefore carries the whole external round trip:
+# SCK pad tco (~8 ns, slow slew) + 74VHC125 (~7) + card tODLY (<=14) + 74VHC125 (~7)
+# + wiring/series R (~2) = ~38 ns, rounded to 40. PROVISIONAL: re-derive after
+# board characterization.
+set sd_clock [get_clocks {pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]
+set sd_out_ports [get_ports {GPIO_1[0] GPIO_1[1] GPIO_1[2]}]
+set_output_delay -clock $sd_clock -max 6.0  $sd_out_ports
+set_output_delay -clock $sd_clock -min -1.0 $sd_out_ports
+set_input_delay  -clock $sd_clock -max 40.0 [get_ports {GPIO_1[3]}]
+set_input_delay  -clock $sd_clock -min 2.0  [get_ports {GPIO_1[3]}]
 
 #**************************************************************
 # Set Minimum Delay
