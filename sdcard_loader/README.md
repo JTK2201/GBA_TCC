@@ -1,0 +1,365 @@
+# microSD ROM loader (`code/sdcard_loader/`)
+
+Boot-time loader that reads a GBA ROM from a raw-sector microSD card over **SPI** and
+writes it into the SDRAM Game Pak aperture, then hands the bus to the CPU. Phase 1 is
+**ROM read only**; saves are a planned phase 2.
+
+Design decisions, in brief:
+- **External module, not the board socket.** The DE1-SoC microSD socket is wired to the
+  HPS only, so an external CatalexV1.0 module is used (see Wiring).
+- **SPI mode.** Same throughput as 1-bit SD-bus mode at the same clock, far less logic, and
+  no CRC hardware (only CMD0/CMD8 need CRCs, and those are constants). Cost: SPI support is
+  optional in the SD spec, so keep a second, older card for bring-up.
+- **Raw sectors, no filesystem.** A descriptor sector gives the ROM length; a fixed LBA
+  region will hold saves in phase 2 without any filesystem metadata to update.
+- **No GPL code.** Written from the SD Physical Layer Simplified Specification.
+  `code/docs/FPGA-SDcard-Reader/` and `code/docs/sdspi/` are GPLv3 reference material:
+  gitignored, never to be copied into `code/`.
+
+> **Status (2026-09-28): working on the board** (the SD build is the top's default:
+> `USE_ONCHIP_GAMEPAK=0`, `USE_SDCARD_LOADER=1`). Loads verified on the DE1-SoC, including
+> greenswap from the card. Simulation (Verilator):
+> - loader suite 13/13;
+> - exact-top boot 3/3 (integration mutation-tested);
+> - a full 16 MiB Pokemon Emerald load: every halfword matches;
+> - FLASH1M save emulation (see below).
+>
+> The SD profile with FLASH1M compiles, fits (40% ALMs) and meets timing with all slacks
+> positive (worst setup +0.97 ns).
+
+---
+
+## Modules
+
+All original Verilog-2001 (`` `timescale 1ns/1ps ``). Dependency order is bottom-up:
+`sd_spi_phy` ← `sd_spi_cmd` ← `sd_spi_ctrl` ← `rom_loader`.
+
+| File | Role |
+| --- | --- |
+| `sd_spi_phy.v` | SPI mode-0 byte transceiver. One byte per `start` pulse, MSB first. Two-rate clock divider (`fast` selects init vs data). Never drives CS. |
+| `sd_spi_cmd.v` | One 6-byte command + response. Frames `{01,idx}`+arg+CRC, polls Ncr bytes for R1, reads 0 or 4 trailing bytes (R1 vs R3/R7), raises `timeout` if no R1. |
+| `sd_spi_ctrl.v` | Card init FSM (CMD0/8/55+41/58, captures CCS) **and** block reader (CMD17 single / CMD18+CMD12 multi). Owns the PHY, muxes it between the command layer and its own raw byte transfers. |
+| `rom_loader.v` | Top. Reads + validates the descriptor sector, latches the ROM length, assembles byte pairs into little-endian halfwords, drives the SDRAM host port, discards the final sector tail, pads an odd length, asserts `loader_done` — or stops with `loader_error` + a code. |
+
+### Layering note
+
+Card init and block reading are one FSM in `sd_spi_ctrl.v`, because splitting them would
+only add a handshake. **What
+phase 2's save-writer will reuse is `sd_spi_phy` + `sd_spi_cmd`** — those are deliberately
+standalone, so a CMD24/CMD25 write path can share the bus layer without duplicating card
+init.
+
+### `rom_loader` interface
+
+```
+clk, rst_n                          in    system clock / active-low reset
+sd_cs_n, sd_sclk, sd_mosi           out   card pins  (mode-0 SPI)
+sd_miso                             in    card pin   (sampled directly — see below)
+
+sdram_addr[27:0], sdram_wdata[31:0] out   SDRAM host port, muxed into
+sdram_wr_en                         out     sdram_controller_top by the parent
+sdram_busy                          in    completion (level, clock_n domain)
+
+loader_active                       out   1 while the loader owns SDRAM; parent holds CPU
+loader_done                         out   1 = ROM in SDRAM, safe to release the CPU
+loader_error                        out   1 = stopped; CPU must stay in reset
+error_code[3:0]                     out   1 INIT 2 DESCRD 3 MAGIC 4 LENGTH 5 ROMRD 6 OVERRUN
+                                            7 CHECKSUM
+rom_length[31:0]                    out   valid from loader_done onward
+save_flash1m                        out   ROM carries "FLASH1M_V"; valid from loader_done
+save_flash512                       out   ROM carries "FLASH_V"/"FLASH512_V"
+save_none                           out   no supported save signature found
+```
+
+Key contract points:
+- **Byte order** follows `code/assembly_code/gba_to_mif.py`: first byte of a pair = low
+  half of the halfword. A swap produces no error anywhere, so the TB pins every halfword.
+- **`sd_miso` is sampled directly, NOT through a synchroniser.** It is source-synchronous
+  to the SCLK this module generates; a two-flop stage delays it by exactly one bit at
+  `DIV_FAST=0` and corrupts every byte. This is an `.sdc` input-delay matter, not a CDC.
+- **SDRAM handshake:** present addr/data/wr_en, hold them stable, sample `sdram_busy` from
+  the *next* cycle, advance only when it is low; `sdram_wr_en` stays high between beats.
+
+### Parameters worth knowing
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `DIV_INIT` | 21 | init SCLK = clk / (2·(DIV+1)); 21 → ~386 kHz at 17 MHz (spec ≤400 kHz) |
+| `DIV_FAST` | 0 | data SCLK = clk/2 → 8.5 MHz at 17 MHz |
+| `PWRUP_CYCLES` | 0xFFFF | power-on settle before CMD0 (drop this for simulation) |
+| `DESC_LBA` | 2048 | descriptor sector; ROM starts at `DESC_LBA+1` |
+| `PAK_BASE` | 0x8000000 | GBA Game Pak base |
+| `MAX_ROM` | 0x2000000 | 32 MiB, the GBA maximum |
+| `CART_BASE` | 0xE000000 | Cart RAM aperture used for SRAM/flash initialization |
+| `FILL_HALFWORDS` | 0x20000 | tag halfwords zeroed (128 KiB flash, one byte per halfword) |
+
+---
+
+## Card layout (raw sectors, no filesystem)
+
+```
+LBA 2048       descriptor:  "GBAR" | rom_length_bytes(LE,4) | save_lba(LE,4) | rom_sum(LE,4) | ...
+LBA 2049..     ROM image, contiguous
+```
+
+`rom_sum` is the 32-bit sum of the ROM halfwords as written to SDRAM. SPI mode never
+checks data CRCs, so the loader verifies this sum and refuses to boot on a mismatch (`E7`).
+
+The host tooling to write this (`gba_to_sdcard.py`, a sibling of `gba_to_mif.py`) is
+**not yet written** — see next steps. `save_lba` is reserved for phase 2 and ignored now.
+
+---
+
+## Wiring: CatalexV1.0 module → `GPIO_1[3:0]`
+
+Module header, top to bottom as silkscreened on the board:
+
+| Module pin | Connects to | `GPIO_1` bit | Header pin (JP2, standard layout) | QSF package pin | Direction |
+| --- | --- | --- | --- | --- | --- |
+| `GND`  | header GND | — | 12 | — | — |
+| `VCC`  | **header 5 V (`VCC5`)** | — | 11 | — | power |
+| `MISO` | `sd_miso` | `GPIO_1[3]` | 4 | `PIN_AC23` | in |
+| `MOSI` | `sd_mosi` | `GPIO_1[2]` | 3 | `PIN_AB21` | out |
+| `SCK`  | `sd_sclk` | `GPIO_1[1]` | 2 | `PIN_AA21` | out |
+| `CS`   | `sd_cs_n` | `GPIO_1[0]` | 1 | `PIN_AB17` | out |
+
+**Why `GPIO_1`:** the loader first used `GPIO_0[35:32]`, but that header's jumper harness
+also carries the LCD bus, whose toggling already caused spurious LCD strobes. A spurious SCK
+edge corrupts every SD command. On the board the card never answered CMD0 there (`E1 0000`),
+so the SD lines moved to their own header. `GPIO_1[35:32]` is the D-pad; `GPIO_1[3:0]`
+already had location and `3.3-V LVTTL` assignments, so no new pin assignments were needed.
+Confirm the header pin numbers against the manual's header figure before wiring.
+
+- **Power `VCC` from 5 V, not 3.3 V.** The module's AMS1117-3.3 LDO has ~1.1 V dropout: from
+  3.3 V the card gets ~2.2 V, below the SD minimum, and never initialises — which looks
+  exactly like broken RTL. `GPIO_*` indices are not header pin numbers; take the 5 V and GND
+  positions from the DE1-SoC manual's header figure, as for the LCD harness.
+- **Logic is 3.3 V end to end.** The onboard 74VHC125 buffer runs from the regulated 3.3 V;
+  the FPGA's 3.3 V LVTTL is a valid HIGH at its inputs and MISO returns at 3.3 V. The
+  No external level shifting. **MISO has no pull-up at the header** (found on the board:
+  it reads 0 V with CS high, since the module tri-states its MISO buffer then), so the QSF
+  enables the FPGA's weak pull-up on `GPIO_1[3]`; without it a silent card reads `0x00`.
+- **SCLK ceiling is the MISO round trip, not the clock source.** In mode 0 the card
+  changes MISO after it sees SCLK fall, and the PHY samples on the `clk` edge that raises
+  SCLK, half a period after the FPGA drove the fall. The loop is: FPGA pad → header series
+  resistor → 74VHC125 → card output delay (up to ~14 ns at default speed) → 74VHC125 →
+  resistor → FPGA pad. Roughly 30–35 ns worst case, so the half-period must exceed that:
+  about 14 MHz at most. The loader runs at 8.5 MHz (58.8 ns half-period, ~25 ns margin).
+  17 MHz is marginal and 25 MHz would not close. These are estimates; the direction holds.
+- If 8.5 MHz SCLK proves unreliable on the flying leads, drop `DIV_FAST` to 1 (4.25 MHz)
+  before suspecting the protocol. The QSF gives `GPIO_1[2:0]` the same slow slew
+  and 8 mA drive as the LCD strobes on this harness, where fast edges caused spurious
+  strobes.
+
+---
+
+## Building and booting from the card
+
+### How the top integrates it
+
+`gba_rev0.v` instantiates `rom_loader` only when `USE_SDCARD_LOADER = 1` **and**
+`USE_ONCHIP_GAMEPAK = 0`. It defaults to off, so every existing build and regression is
+unchanged (with it off, `loader_done` is the constant 1 and every path below reduces to its
+original form).
+
+- **CPU held in reset during the load.** `sys_nrst = nrst && loader_done` resets the CPU,
+  timers, IO registers, PPU and the CPU-side state in the top. The SDRAM controller, LCD
+  stack, input synchronizers and debug monitors stay on the raw board reset `nrst`. `dma.v`
+  has no reset; its enables live in `io_registers`, so it stays idle for free.
+- **`nWAIT` forced high while `loader_active`.** The core clock is `MCLK && nWAIT` and it
+  resets synchronously, so it must keep clocking while held in reset.
+- **SDRAM host-port mux.** The loader drives `addr`, `wr_data`, `wr_en`, `MAS` (halfword)
+  and `sign_extend` while `loader_active`; CPU/DMA reads are blocked from the port.
+- **HEX shows the loader until the ROM is in SDRAM**: `HEX5` = `A` while loading or `E` on
+  failure, `HEX4` = error code (1 init, 2 descriptor read, 3 magic, 4 length, 5 ROM read,
+  6 overrun, 7 checksum), `HEX3:0` = KiB loaded. After `loader_done` HEX returns to its normal
+  `SW[8]`/`SW[7:6]` views. On failure the CPU stays in reset for good.
+- **KEY[0] reloads the ROM**, since the loader is on the board reset.
+
+### Build the SD bitstream
+
+Add to `gba_rev0.qsf` (or change the two defaults at the top of `gba_rev0.v`):
+
+```
+set_parameter -name USE_ONCHIP_GAMEPAK 0
+set_parameter -name USE_SDCARD_LOADER 1
+```
+
+The retail BIOS (`BIOS_INIT_FILE` default) is kept: it validates the cartridge header, so
+a real game must have a correct header checksum. `gba_to_sdcard.py` warns when it doesn't.
+
+### Write the card
+
+```sh
+python3 code/assembly_code/gba_to_sdcard.py game.gba game.img
+sudo dd if=game.img of=/dev/sdX bs=512 seek=2048 conv=fsync   # check sdX with lsblk first
+```
+
+The script only builds the image (descriptor sector + ROM, sector-padded) and prints the
+`dd` command; it never writes a device. The card will look unformatted to a PC afterwards.
+
+---
+
+## Save types (2026-09-28)
+
+The SD loader scans ROM bytes for save-library signatures. `FLASH1M_V` selects
+128 KiB flash, `FLASH_V`/`FLASH512_V` selects 64 KiB flash, and `SRAM_V`/`SRAM_F_V`
+selects 32 KiB SRAM. FLASH1M takes precedence over FLASH512, which takes precedence
+over SRAM. An untagged ROM gets absent-save behavior: reads return `0xFF` and writes
+are discarded. EEPROM is not implemented.
+
+- **SRAM:** mirrors every 32 KiB, including the `0x0F` aperture. After the ROM
+  checksum passes, the loader fills its 16,384 SDRAM halfwords with `0xFFFF`.
+- **8-bit save bus:** SRAM and flash wide loads repeat the addressed byte; wide
+  stores write only the byte selected by the low address bits. Signed loads
+  extend the resulting byte or repeated halfword.
+- **Flash:** FLASH1M uses Macronix ID `C2 09`; FLASH512 uses `C2 1C`. Both support
+  ID mode, byte program, 4 KiB sector erase and chip erase. FLASH1M additionally
+  supports `B0` bank switching; FLASH512 ignores that command and has one bank.
+  Each flash byte occupies one SDRAM halfword `{tag, data}`. The loader clears
+  131,072 or 65,536 halfwords before releasing the CPU, so blank flash reads `0xFF`.
+  Erase increments the sector generation counter without extra SDRAM writes.
+- **Build profiles:** without the loader, the top retains writable SRAM for the
+  synthetic BIOS/on-chip test profile; that profile must seed its own storage.
+  `FORCE_FLASH1M` remains available for simulations that preload SDRAM and its
+  flash tag storage themselves.
+- **Limits:** flash retains the existing simplified program/erase model. A byte
+  last programmed exactly 255 erases of its sector ago can reappear after the
+  8-bit generation counter wraps. Saves are volatile and a loader reset clears
+  them; there is no SD save persistence yet. These changes are simulation-tested,
+  not a new board or timing validation.
+
+- **Phase 2 (saves to the card):** the file on the card should be the raw 128 KiB flash
+  image. Tags must be translated both ways: restore = write `{gen, byte}`, with the
+  counters at 1; dump = read bytes through the tag check.
+
+## Testbenches
+
+Live in `code/simulation/gba_rev0_tb/` (that tree is gitignored, per project convention).
+Every runner uses **Verilator** (`verilator --binary --timing`, via the shared
+`vl_common.sh`), like the rest of the project's regressions. Each case with different
+parameters is its own build (`-G` on the testbench top).
+
+| File | What it checks |
+| --- | --- |
+| `tb_sd_spi_phy.v` | Loopback (MISO tied to MOSI): bit order, rx capture point, exactly 8 SCLK edges/byte. The cheapest place to catch an off-by-one. |
+| `sd_card_model.v` | Behavioural SPI card, original from the SD spec (not the GPL/MIT references). Adversarial latency knobs (`NCR_BYTES`, `ACMD41_NAKS`, `TOKEN_DELAY`, `STOP_BUSY`) + self-checks (unknown command, out-of-range LBA, CS-mid-block). |
+| `tb_rom_loader.v` | End-to-end through a mock SDRAM port that reproduces `sdram_controller_top`'s `busy`/`new_beat` semantics with a pseudo-random refresh stall. Verifies every halfword, address, the odd-length pad, tail discard, and the error paths. Parameterised: `CCS_MODE`, `ROM_LEN`, `CORRUPT`, latency knobs. |
+| `tb_rom_loader_sdram.sv` | Integration against the **real** `sdram_controller_top` + `sdram_tb_model` + real PLL model. Loads, then reads the ROM back **through the wrapper**; confirms PAK-bank commands and zero protocol errors. This is what closes the "validated against the real wrapper" gap. |
+| `tb_sdcard_boot.sv` (`run_sdcard_boot.sh`) | **Exact-top boot**: the real `gba_rev0` with the SD profile, fast-boot retail BIOS, card on `GPIO_1[3:0]`. Checks every cycle of the load that the CPU is held in reset, `nWAIT` is high, no CPU write occurs and no CPU read reaches SDRAM, and HEX shows `A`; then that the first CPU fetch is the reset vector and that `sdcard_boot_test.s`, running from SDRAM, produces the expected checksum. A corrupt card must show `E3` and keep the CPU in reset. |
+| `tb_cart_flash.sv` (`run_cart_flash.sh`) | `cart_flash.v` in front of the real `sdram_controller_top` + `sdram_tb_model`, with a bus model that follows the top's `nWAIT` acceptance rule. Covers SRAM passthrough and mirroring; FLASH1M ID, stray writes swallowed, program (exactly one SDRAM write, even with idle cycles after `A0`), byte/half/word and signed loads, banks, sector and chip erase, and 300 erases wrapping the counter. Mutation-tested (writes leaking to SDRAM, counter reaching 0, state advancing without acceptance). |
+| `tb_sdcard_rom_load.sv` (`run_sdcard_rom_load.sh`) | Exact top booting a real card image through the loader, with the full 64 MiB SDRAM model. Compares every PAK halfword with the `.gba`, then traces the boot. Options: `PRELOAD=1`, `FORCE_FLASH1M=1`, `BIOS=<mif>`, `+FLASH_ID=`, `+CART_GARBAGE`, `+IDLE_PC=`; stops early on the test ROM's IWRAM result marker. |
+| `flash1m_test.s` | Self-checking FLASH1M ROM that carries the `"FLASH1M_V103"` tag, so the loader's own detection enables flash mode. 34 checks through the real CPU: ID, blank chip, program, loads, stray write, banks, sector and chip erase, plus cases ported from jsmolka `save/flash.asm` (mirrors, STRH/STR lane, 4 KiB fill then erase). With `+CART_GARBAGE` it passes only if the loader's fill ran. |
+| `sdcard_boot_test.s`, `build_sdcard_boot.py` | The boot test's Game Pak program (checksums a 3 KiB multi-sector table with word, byte and halfword loads; the last halfword reads the loader's `0xFF` odd-length pad) and its helper (table, expected checksum, card-model hex). The card image is built by the real `gba_to_sdcard.py`. |
+
+### Exact-top boot test
+
+```sh
+code/simulation/gba_rev0_tb/run_sdcard_boot.sh
+```
+
+Three cases: boot from the card (`[PASS] booted from microSD …`); a corrupt card, which
+must show `E3` and keep the CPU in reset; and no card answering at all (MISO only pulled
+up), which must show `E1 00FF` after the CMD0 retries run out. The no-card case runs about
+3.3 M cycles; the whole runner takes about 30 s.
+
+### Run everything
+
+```sh
+code/simulation/gba_rev0_tb/run_sdcard_loader.sh
+```
+
+Thirteen cases: PHY loopback; load with CCS=1 and CCS=0; min and max card latency; a
+sector-aligned length; a single-sector ROM; two corrupt-descriptor cases (wrong magic,
+zero length) that must stop **without** asserting `loader_done`; a flipped ROM byte that
+must raise `ERR_CHECKSUM`; an "SDRAM outpaced by
+feed" case that must raise `ERR_OVERRUN`; and two integration cases that round-trip the ROM
+through the real `sdram_controller_top`. Exit status is non-zero if any case fails.
+
+### Run one case by hand
+
+```sh
+cd code
+verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style -Wno-TIMESCALEMOD \
+    --top-module tb_rom_loader -Mdir /tmp/rl -o sim \
+    -GCCS_MODE=0 -GROM_LEN=4194304 \
+    sdcard_loader/sd_spi_phy.v sdcard_loader/sd_spi_cmd.v \
+    sdcard_loader/sd_spi_ctrl.v sdcard_loader/rom_loader.v \
+    simulation/gba_rev0_tb/sd_card_model.v simulation/gba_rev0_tb/tb_rom_loader.v
+/tmp/rl/sim        # byte addressing, a 4 MiB ROM
+```
+
+A pass prints `tb_rom_loader: PASS (<N> halfwords verified)`. **An exit code of zero is not
+a pass** — grep for the `PASS` marker, as the runner does.
+
+### Coverage — and its limits
+
+Functional simulation only — no synthesis, timing, or board coverage. The suite was
+**mutation-tested**: breaking the byte order, tail discard, odd-length pad, address stride,
+descriptor endianness, magic check, busy-wait, or `wr_en` stability each makes it fail — a
+suite that cannot fail proves nothing.
+
+**Now also covered:** the loader against the *real* `sdram_controller_top`
+(`tb_rom_loader_sdram.sv`) — write then read-back through the wrapper, both CCS modes, with
+faithful PLL clock phases. The `new_beat` handshake reading is validated; the mock was not
+optimistic.
+
+`ERR_OVERRUN` is now tested via an "SDRAM outpaced by feed" case that slows the mock SDRAM
+below the byte rate (unreachable at real timing, where SD is ~8× slower than a write).
+
+**Board bug found 2026-09-27 (fixed):** `sd_spi_cmd` stopped after the 4 argument bytes,
+so the CRC byte was never sent; a real card saw CMD0 with CRC `0xFF`, ignored it, and
+never entered SPI mode (HEX `E1 0000` on every card). Every simulation still passed, because
+the card model — written by the same author — took the first poll byte as byte 6 and never
+checked the CRC. The model now checks the CRC on CMD0/CMD8 and the stop bit on every
+command, and the old code fails against it exactly as it failed on the board.
+
+**The top-level integration is covered by `tb_sdcard_boot.sv`**, and was mutation-tested by
+reverting each coupling in a copy of `gba_rev0.v`: the CPU core back on raw `nrst`,
+`sys_nrst` ignoring `loader_done`, `nWAIT` not forced, and the loader's writes not muxed to
+SDRAM are each caught. Two honest caveats:
+- **Without the forced `nWAIT` the boot still works in simulation**; only the test's direct
+  assertion fails. The core gets enough clock between loader beats to finish its reset.
+  The term is kept because it makes that guarantee unconditional over a multi-second load.
+- **Blocking CPU reads from SDRAM during the load is unreachable**: a CPU held in reset only
+  fetches its reset vector from the BIOS. Removing the gate is not caught. It is kept as a
+  guard against a future change to how the CPU is held.
+
+**Now also covered (Verilator, 2026-09-27):** a full 16 MiB load of Pokemon Emerald from the
+exact card image. All 8,388,608 halfwords match, with 0 card and 0 SDRAM protocol errors,
+followed by the retail-BIOS cold boot.
+
+**Still not covered:** the SDRAM busy-wait in the *normal* regime (removing it still passes,
+since a write always completes before the next halfword; it's defensive, load-bearing only
+if `DIV_FAST` drops).
+
+---
+
+## Next steps
+
+Done: handshake against the real wrapper; the image builder `gba_to_sdcard.py`; top-level
+integration behind `USE_SDCARD_LOADER`; QSF sources, pin drive/slew, and provisional SDC
+I/O constraints; exact-top boot test.
+
+1. **Board bring-up.** Build the SD profile (see above), write a card, and power on. First
+   check the module's `VCC` is on 5 V. Watch HEX: `A0` with a rising KiB count, then the
+   game. `E3`/`E4` mean the card image is wrong; a freeze after the BIOS logo means the
+   loaded bytes are wrong (bad header, byte order, or address). On `E1` (init failed)
+   HEX3:2 is the command that failed and HEX1:0 the card's last R1 byte:
+
+   | HEX | Meaning | Look at |
+   | --- | --- | --- |
+   | `E1 00FF` | CMD0 never answered: MISO stayed high | VCC on 5 V; CS/SCK/MOSI reaching the card; MISO wiring; card seated; a card without SPI mode |
+   | `E1 00xx` (xx ≠ 01) | card answered CMD0 but not "idle" | bit timing / wiring swaps (MOSI↔MISO), noise on SCK |
+   | `E1 0805` | CMD8 illegal: an old SDv1 (≤ 2 GB SDSC) card | use an SDHC card, or add SDv1 support |
+   | `E1 08xx` otherwise | CMD8 echo wrong | card voltage range / signal integrity |
+   | `E1 2901` | ACMD41 never left idle | card undervolted (VCC on 3.3 V gives ~2.2 V); weak supply |
+   | `E1 3Axx` | CMD58 failed | rare; note the value |
+   | `E7` | ROM data received differs from the descriptor's checksum | bit errors on the card link: shorten wires, or lower `DIV_FAST` to 1 (4.25 MHz). Images from before the checksum existed also fail: rebuild them with `gba_to_sdcard.py` |
+
+   Press KEY[0] to retry after inserting or reseating the card: the loader restarts.
+2. **Measure and re-derive the SDC I/O delays** on the real harness (they are marked
+   PROVISIONAL), and confirm 8.5 MHz SCK is clean; fall back to `DIV_FAST = 1` if not.
+3. **Phase 2 (saves):** add a CMD24/CMD25 write path reusing `sd_spi_phy` + `sd_spi_cmd`,
+   into a fixed-LBA save region (`save_lba` is already in the descriptor); decide the commit
+   trigger and power-loss policy.
