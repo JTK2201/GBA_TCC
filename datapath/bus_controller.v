@@ -9,8 +9,9 @@
 //
 //  `request` qualifies every region strobe so DMA-pending and CPU-internal
 //  phases cannot repeat a held transaction. Only 0x00000000-0x00003FFF selects
-//  BIOS. Unmapped regions, the rest of sections 0/1, and write-only IO reads
-//  fall back to the retained CPU opcode supplied on `data_open_bus`.
+//  BIOS. Unmapped regions, the rest of sections 0/1, addresses at or above
+//  0x10000000 (which do not mirror the map), and write-only IO reads fall back
+//  to the retained CPU opcode supplied on `data_open_bus`.
 // =============================================================================
 
 module bus_controller(
@@ -52,7 +53,7 @@ module bus_controller(
 	output reg	 		we_cartram	 = 0
 );
 
-wire [3:0] mem_section = rd_addr[27:24];
+wire [3:0] mem_section = (rd_addr[31:28] != 4'd0) ? 4'h1 : rd_addr[27:24];
 wire       bios_address = rd_addr[27:14] == 14'd0;
 
 always @(*) begin

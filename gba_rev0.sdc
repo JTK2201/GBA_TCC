@@ -164,6 +164,19 @@ set_multicycle_path -hold 1 \
       -from [get_ports DRAM_DQ*] \
       -to $sdram_rd_regs
 
+# pak_prefetch writes fill data into buf_data (clock_n) on the first clock_n
+# edge that sees the fill beat done. The data is the core capture register
+# (formatted by the wrapper's beat qualifiers, latched at beat start): it loads
+# on the SDRAM edge that raises done_fast, and done is retimed on the falling
+# edge, so that clock_n edge is at least one SDRAM clock after the data
+# launched; the fill keeps the port, so nothing reloads it before the capture.
+# Without this STA times the nearly coincident SDRAM/clock_n rising edges
+# (0.002 ns). -start moves only the launch edge, one SDRAM clock earlier.
+set pf_fill_src [get_registers {*sdram_controlleri|rd_data_r[*] *sdram_controller|word_r* *sdram_controller|rd_byte_r* *sdram_controller|rd_lane_r* *sdram_controller|rd_sign_r*}]
+set pf_buf_regs [get_registers {*pak_prefetch|buf_data*}]
+set_multicycle_path -setup -start 2 -from $pf_fill_src -to $pf_buf_regs
+set_multicycle_path -hold  -start 1 -from $pf_fill_src -to $pf_buf_regs
+
 #**************************************************************
 # Set Maximum Delay
 #**************************************************************

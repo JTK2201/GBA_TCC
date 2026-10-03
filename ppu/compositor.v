@@ -289,21 +289,24 @@ module compositor (
             ? object_data : sort_obj_mosaic;
     end
 
-    // Pull one background FIFO per phase and insert its pixel into the
-    // already-sorted top-two list. Strict-less comparisons reproduce GBA tie
-    // ordering: OBJ wins ties with BG, and lower-numbered BG wins BG ties.
+    // Pull one background FIFO per phase and keep its pixel as that BG's
+    // candidate; the top-two list is built in phase 3 from the OBJ/backdrop
+    // entry and all four candidates, against the live BG enables at that
+    // edge. A DISPCNT BG enable written mid-line therefore takes effect for
+    // every BG of a pixel at the same point, the end of its phase 3 (tick
+    // 45+4x, NanoBoyAdvance's merge cycle 46+4x); sampling BG0's enable in
+    // phase 0 made such a write show one pixel late (mGBA "Layer toggle 2").
+    // Strict-less comparisons in BG order reproduce GBA tie ordering: OBJ
+    // wins ties with BG, and lower-numbered BG wins BG ties.
+    reg        cand_ok [0:3];
+    reg [14:0] cand_color [0:3];
+    reg [1:0]  cand_priority [0:3];
+    reg        cur_ok;
+    reg        ins_ok;
+    reg [14:0] ins_color;
+    reg [1:0]  ins_priority;
+    integer    ins_bg;
     always @* begin : sort_next
-        next_first_backdrop = sort_first_backdrop;
-        next_first_obj = sort_first_obj;
-        next_first_bg = sort_first_bg;
-        next_first_color = sort_first_color;
-        next_first_priority = sort_first_priority;
-        next_second_backdrop = sort_second_backdrop;
-        next_second_obj = sort_second_obj;
-        next_second_bg = sort_second_bg;
-        next_second_color = sort_second_color;
-        next_second_priority = sort_second_priority;
-
         bg_ready = 4'b0000;
         raw_bg_color = {7'd0, bg_color_i[phase]};
         raw_bg_opaque = bg_opaque[phase];
@@ -321,38 +324,63 @@ module compositor (
             selected_bg_opaque = mosaic_bg_opaque[phase];
         end
 
+        cur_ok = 1'b0;
         if (enable && active) begin
-            if (display_enable_bg[phase]
-                && !(is_bitmap_16bpp && (phase == 2'd3))) begin
+            // Drain every FIFO, shown or not: a text BG runs on its latched
+            // enable, and a live enable set mid-line must not see stale pixels.
+            if (!(is_bitmap_16bpp && (phase == 2'd3))) begin
                 bg_ready[phase] = 1'b1;
             end
             if (is_bitmap_16bpp && (phase == 2'd2)) begin
                 bg_ready[3] = 1'b1;
             end
+            cur_ok = bg_valid[phase] && selected_bg_opaque
+                && sort_window[phase];
+        end
 
-            if (bg_valid[phase] && selected_bg_opaque
-                && display_enable_bg[phase] && sort_window[phase]) begin
-                if (sort_first_backdrop
-                    || (bg_priority_i[phase] < sort_first_priority)) begin
+        next_first_backdrop = sort_first_backdrop;
+        next_first_obj = sort_first_obj;
+        next_first_bg = sort_first_bg;
+        next_first_color = sort_first_color;
+        next_first_priority = sort_first_priority;
+        next_second_backdrop = sort_second_backdrop;
+        next_second_obj = sort_second_obj;
+        next_second_bg = sort_second_bg;
+        next_second_color = sort_second_color;
+        next_second_priority = sort_second_priority;
+
+        // BG3 is the live candidate in phase 3; BG0-2 were kept earlier.
+        for (ins_bg = 0; ins_bg < 4; ins_bg = ins_bg + 1) begin
+            if (ins_bg == 3) begin
+                ins_ok = cur_ok;
+                ins_color = selected_bg_color;
+                ins_priority = bg_priority_i[3];
+            end else begin
+                ins_ok = cand_ok[ins_bg];
+                ins_color = cand_color[ins_bg];
+                ins_priority = cand_priority[ins_bg];
+            end
+            if (ins_ok && display_enable_bg[ins_bg]) begin
+                if (next_first_backdrop
+                    || (ins_priority < next_first_priority)) begin
+                    next_second_backdrop = next_first_backdrop;
+                    next_second_obj = next_first_obj;
+                    next_second_bg = next_first_bg;
+                    next_second_color = next_first_color;
+                    next_second_priority = next_first_priority;
+
                     next_first_backdrop = 1'b0;
                     next_first_obj = 1'b0;
-                    next_first_bg = 4'b0001 << phase;
-                    next_first_color = selected_bg_color;
-                    next_first_priority = bg_priority_i[phase];
-
-                    next_second_backdrop = sort_first_backdrop;
-                    next_second_obj = sort_first_obj;
-                    next_second_bg = sort_first_bg;
-                    next_second_color = sort_first_color;
-                    next_second_priority = sort_first_priority;
-                end else if (sort_second_backdrop
-                             || (bg_priority_i[phase]
-                                 < sort_second_priority)) begin
+                    next_first_bg = 4'b0001 << ins_bg;
+                    next_first_color = ins_color;
+                    next_first_priority = ins_priority;
+                end else if (next_second_backdrop
+                             || (ins_priority < next_second_priority)) begin
                     next_second_backdrop = 1'b0;
                     next_second_obj = 1'b0;
-                    next_second_bg = 4'b0001 << phase;
-                    next_second_color = selected_bg_color;
-                    next_second_priority = bg_priority_i[phase];
+                    next_second_bg = 4'b0001 << ins_bg;
+                    next_second_color = ins_color;
+                    next_second_priority = ins_priority;
                 end
             end
         end
@@ -493,6 +521,9 @@ module compositor (
             for (reset_i = 0; reset_i < 4; reset_i = reset_i + 1) begin
                 mosaic_bg_opaque[reset_i] <= 1'b0;
                 mosaic_bg_color[reset_i] <= 15'd0;
+                cand_ok[reset_i] <= 1'b0;
+                cand_color[reset_i] <= 15'd0;
+                cand_priority[reset_i] <= 2'd0;
             end
         end else if (enable) begin
             // Scanline and window timing.
@@ -584,16 +615,9 @@ module compositor (
                     sort_second_priority <= 2'd0;
                     fetch_x <= fetch_x + 8'd1;
                 end else begin
-                    sort_first_backdrop <= next_first_backdrop;
-                    sort_first_obj <= next_first_obj;
-                    sort_first_bg <= next_first_bg;
-                    sort_first_color <= next_first_color;
-                    sort_first_priority <= next_first_priority;
-                    sort_second_backdrop <= next_second_backdrop;
-                    sort_second_obj <= next_second_obj;
-                    sort_second_bg <= next_second_bg;
-                    sort_second_color <= next_second_color;
-                    sort_second_priority <= next_second_priority;
+                    cand_ok[phase] <= cur_ok;
+                    cand_color[phase] <= selected_bg_color;
+                    cand_priority[phase] <= bg_priority_i[phase];
                 end
 
                 // Palette return path and final blend-stage handoff.

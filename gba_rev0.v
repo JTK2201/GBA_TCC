@@ -131,7 +131,7 @@ localparam MIF_STATUS_IRQ_DMA   = "code/hw-test/mif/status-irq-dma.mif";
 localparam MIF_VRAM_MIRROR      = "code/hw-test/mif/vram-mirror.mif";
 
 parameter BIOS_INIT_FILE = "code/hw-test/mif/GBA_bios.mif";
-parameter GAMEPAK_INIT_FILE = MIF_RAM_ACCESS_TIMING;  // <-- select hw-test here
+parameter GAMEPAK_INIT_FILE = MIF_VRAM_MIRROR;  // <-- select hw-test here
 parameter USE_ONCHIP_GAMEPAK = 1'b0;
 // Boot-time microSD ROM loader. It fills the SDRAM-backed PAK, so it is built
 // only when USE_ONCHIP_GAMEPAK = 0. Off by default: without a card it would
@@ -173,6 +173,7 @@ wire        loader_error;
 wire [3:0]  loader_error_code;
 wire [31:0] loader_bytes;
 wire [31:0] loader_rom_length;
+wire        pak_rom_loaded = (loader_rom_length != 32'd0);   // SD image in SDRAM
 wire [15:0] loader_init_diag;
 wire [27:0] loader_sdram_addr;
 wire [31:0] loader_sdram_wdata;
@@ -287,6 +288,7 @@ wire [31:0] data_gamepak;
 reg  [31:0] cpu_open_bus = 32'd0;
 reg         cpu_exec_bios = 1'b0;
 reg         cpu_exec_gamepak = 1'b0;
+reg         cpu_exec_ewram = 1'b0;
 
 wire        rden_bios;
 wire        rden_ewram;
@@ -491,18 +493,27 @@ end
 
 wire busy;
 wire [6:0] ready_mem;
+// SDRAM Game Pak prefetch (pak_prefetch, SDRAM build only). While a prefetch
+// fill beat owns the SDRAM port, only a foreground SDRAM request waits on it;
+// every other access ignores the port's `busy`.
+wire        pf_serve, pf_ready, pf_fill_own, pf_fill_word;
+wire [27:0] pf_fill_addr;
+wire [31:0] pf_rdata;
+wire        sdram_fg_rd, sdram_fg_wr;
+wire [4:0]  pak_wait_left;   // WAITCNT model edges left on a Game Pak access
+wire        busy_fg = pf_fill_own ? (sdram_fg_rd || sdram_fg_wr) : busy;
 reg nWAIT = 0;
 reg cpu_halted = 0;
 reg halt_transition_wait = 0;
 reg halt_request_seen = 0;
 reg [1:0] dma_halt_wake_wait = 0;
-wire mem_ready = !busy && &ready_mem;
+wire mem_ready = !busy_fg && &ready_mem;
 reg dma_ppu_ram_wait_sampled = 1'b0;
 // DMA completion. Palette/VRAM/OAM finish on the inverse edge, so their
 // ready is taken as sampled there (as nWAIT samples it for the CPU): the live
 // level after a finished 32-bit access is already the next access's first
 // wait (the request stays up while DMA holds), which held DMA forever.
-wire dma_mem_hold = busy || !(&{ready_mem[6:4], ready_mem[0]}) ||
+wire dma_mem_hold = busy_fg || !(&{ready_mem[6:4], ready_mem[0]}) ||
                     dma_ppu_ram_wait_sampled;
 wire bus_request = (|dma_request) ||
                    (!(|dma_pending) && !(|dma_active) && !nMREQ_cpu);
@@ -606,6 +617,15 @@ always @(posedge clock or negedge sys_nrst) begin
                                              : data_bus;
 end
 
+// Like the memories, an open-bus read returns the byte/halfword lane the
+// address selects, zero/sign-extended (BIOS/unmapped LDRB/LDRH).
+wire [7:0]  open_bus_byte = cpu_open_bus >> {addr_bus[1:0], 3'b000};
+wire [15:0] open_bus_half = addr_bus[1] ? cpu_open_bus[31:16] : cpu_open_bus[15:0];
+wire [31:0] open_bus_read =
+    (MAS == 2'b00) ? {{24{sign_extend & open_bus_byte[7]}}, open_bus_byte} :
+    (MAS == 2'b01) ? {{16{sign_extend & open_bus_half[15]}}, open_bus_half} :
+                     cpu_open_bus;
+
 // Remember the region supplying the accepted CPU opcode. The BIOS origin
 // qualifies its protected system-control writes, including DMA transfers that
 // run while a BIOS routine owns the stalled CPU. Game Pak prefetch may continue
@@ -614,8 +634,10 @@ always @(posedge clock or negedge sys_nrst) begin
     if (!sys_nrst) begin
         cpu_exec_bios <= 1'b0;
         cpu_exec_gamepak <= 1'b0;
+        cpu_exec_ewram <= 1'b0;
     end else if (cpu_cycle_accepted && !nRW_CPU && !nOPC_cpu) begin
         cpu_exec_bios <= addr_cpu[27:14] == 14'd0;
+        cpu_exec_ewram <= addr_cpu[27:24] == 4'h2;
         cpu_exec_gamepak <= (addr_cpu[27:25] == 3'b100) ||
                             (addr_cpu[27:25] == 3'b101) ||
                             (addr_cpu[27:25] == 3'b110);
@@ -689,7 +711,7 @@ bus_controller bus_controller(
 	.data_pakrom (data_pakrom),
 		.data_cartram(data_cartram),
 		.data_main	 (data_main),
-		.data_open_bus (cpu_open_bus),
+		.data_open_bus (open_bus_read),
 
 	// output
 	.data_o		(data_bus),
@@ -789,18 +811,33 @@ sdram_controller_top sdram_controller(
     .clock_sdram(clock_sdram),
     .nrst       (nrst),
     .MAS        (loader_active ? 2'b01 :                // loader: halfwords
+                 pf_fill_own   ? (pf_fill_word ? 2'b10 : 2'b01) :
                  cart_access   ? cart_sd_MAS : MAS),
-    .sign_extend (loader_active ? 1'b0 : sign_extend),
+    .sign_extend (loader_active || pf_fill_own ? 1'b0 : sign_extend),
     .sram_wait  (wscnt_reg[1:0]),
+    .dma_access (!loader_active && !pf_fill_own && (|dma_active)),
+    // A Game Pak read whose SDRAM part is done while the WAITCNT model still
+    // needs 2+ edges: no new beat can start for at least 8 SDRAM clocks (DMA,
+    // which takes `ready` directly, 4 clocks sooner than the CPU), enough for
+    // a refresh, so it no longer lands on a later access. Not with WAITCNT
+    // prefetch on: there such a refresh closes the row that the zero-slack
+    // prefetch fills need next (mGBA Timing 1284 vs 1299 with it allowed).
+    .refresh_ok (!loader_active && !pf_fill_own && sdram_fg_rd && rden_pakrom &&
+                 !busy && (pak_wait_left >= 5'd2) && !wscnt_reg[14]),
 
-    .rd_en      (!loader_active &&
-                 ((!USE_ONCHIP_GAMEPAK && rden_pakrom) ||
-                  rden_ewram || cart_sd_rd)),
+    // A loaded Game Pak ROM is read-only: a CPU/DMA store there becomes a
+    // read of the same location, keeping the handshake while leaving the image
+    // intact. Builds without a loaded image (no SD loader) keep the aperture
+    // writable so test programs can preload it.
+    // A prefetch fill beat, once started, keeps the port until it completes
+    // (the foreground request waits on busy_fg); a served prefetch hit never
+    // reaches SDRAM.
+    .rd_en      (!loader_active && (pf_fill_own || sdram_fg_rd)),
     .wr_en      (loader_active ? loader_sdram_wr_en :
-                 ((!USE_ONCHIP_GAMEPAK && we_pakrom) ||
-                  we_ewram || cart_sd_wr)),
+                 (!pf_fill_own && sdram_fg_wr)),
 	
     .addr       (loader_active ? loader_sdram_addr  :
+                 pf_fill_own   ? pf_fill_addr       :
                  cart_access   ? cart_sd_addr       : addr_bus[27:0]),
     .wr_data    (loader_active ? loader_sdram_wdata :
                  cart_access   ? cart_sd_wdata      : data_bus),
@@ -819,6 +856,14 @@ sdram_controller_top sdram_controller(
 );
 
 assign DRAM_CLK = clock_sdram_d;
+
+assign sdram_fg_rd = !loader_active &&
+                     ((!USE_ONCHIP_GAMEPAK && ((rden_pakrom && !pf_serve) ||
+                                               (we_pakrom && pak_rom_loaded))) ||
+                      rden_ewram || cart_sd_rd);
+assign sdram_fg_wr = !loader_active &&
+                     ((!USE_ONCHIP_GAMEPAK && we_pakrom && !pak_rom_loaded) ||
+                      we_ewram || cart_sd_wr);
 // Game Pak reads past the loaded ROM image return the address bus pattern:
 // each halfword reads (address >> 1) & 0xFFFF (jsmolka unsafe.gba test 2).
 wire        rom_open_bus = (loader_rom_length != 32'd0) &&
@@ -830,7 +875,8 @@ wire [31:0] rom_bus_data =
     (MAS == 2'b01) ? {{16{sign_extend & rom_bus_half[15]}}, rom_bus_half} :
                      {{24{sign_extend & rom_bus_byte[7]}}, rom_bus_byte};
 assign data_pakrom = USE_ONCHIP_GAMEPAK ? data_gamepak :
-                     rom_open_bus ? rom_bus_data : data_sdram;
+                     rom_open_bus ? rom_bus_data :
+                     pf_serve     ? pf_rdata     : data_sdram;
 assign data_ewram = data_sdram;
 
 bios #(
@@ -869,11 +915,68 @@ generate
             .request_toggle (bus_request_toggle),
             .waitcnt        (wscnt_reg),
             .rdata          (data_gamepak),
-            .ready          (ready_mem[6])
+            .ready          (ready_mem[6]),
+            .wait_left      ()
         );
+        assign pak_wait_left = 5'd0;
+        assign pf_serve     = 1'b0;
+        assign pf_ready     = 1'b1;
+        assign pf_rdata     = 32'd0;
+        assign pf_fill_own  = 1'b0;
+        assign pf_fill_word = 1'b0;
+        assign pf_fill_addr = 28'd0;
     end else begin : generate_sdram_gamepak
+        // Data comes from SDRAM; this timing-only copy of the Game Pak model
+        // holds the WAITCNT N/S access time, so the access ends when both it
+        // and the SDRAM read are done. Its own prefetch stays masked off:
+        // pak_prefetch models WAITCNT bit 14 here, serving buffered opcodes
+        // (ready/data) and reading ahead through the SDRAM port.
+        wire pak_timing_ready;
         assign data_gamepak = 32'd0;
-        assign ready_mem[6] = 1'b1;
+        assign ready_mem[6] = pf_serve ? pf_ready : pak_timing_ready;
+        pak_prefetch pak_prefetch (
+            .clk            (clock_n),
+            .nrst           (sys_nrst),
+            .waitcnt        (wscnt_reg),
+            .addr           (addr_bus[27:0]),
+            .rden           (rden_pakrom),
+            .wren           (we_pakrom),
+            .size           (MAS),
+            .opcode_fetch   (!(|dma_active) && !nOPC_cpu),
+            .request_toggle (bus_request_toggle),
+            .serve_allow    (!rom_open_bus),
+            .bus_done       (!dma_cpu_hold && mem_ready && cpu_run_allowed),
+            .serve          (pf_serve),
+            .ready          (pf_ready),
+            .rdata          (pf_rdata),
+            .fill_allow     (!loader_active && !cpu_exec_ewram),
+            .port_free      (!sdram_fg_rd && !sdram_fg_wr),
+            .fill_own       (pf_fill_own),
+            .fill_addr      (pf_fill_addr),
+            .fill_word      (pf_fill_word),
+            .fill_done      (pf_fill_own && !busy),
+            .fill_data      (data_sdram)
+        );
+        gamepak_rom #(
+            .TIMING_ONLY (1)
+        ) gamepak_timing (
+            .clk            (clock_n),
+            .nrst           (sys_nrst),
+            .addr           (addr_bus[27:0]),
+            .rden           (rden_pakrom),
+            .wren           (we_pakrom),
+            .size           (MAS),
+            .sign_extend    (sign_extend),
+            .seq            (SEQ),
+            .opcode_fetch   (!(|dma_active) && !nOPC_cpu),
+            .cpu_exec_gamepak (cpu_exec_gamepak),
+            .dma_access     (|dma_active),
+            .request_toggle (bus_request_toggle),
+            .waitcnt        (wscnt_reg & 16'hBFFF),
+            .rdata          (),
+            .ready          (pak_timing_ready),
+            .wait_left      (pak_wait_left)
+        );
     end
 endgenerate
 
@@ -1446,7 +1549,7 @@ always @(posedge clock_sdram or negedge nrst)
 
 // DMA0: 0x040000BA | DMA1: 0x040000C6 | DMA2: 0x040000D2 | DMA3: 0x040000DE
 // DMA0 channel
-dma dma0 (
+dma #(.SRC_MASK(32'h07FFFFFF), .DST_MASK(32'h07FFFFFF)) dma0 (
     .clock		(clock),
     .dmasad_o	(dma0sad_o),
     .dmadad_o	(dma0dad_o),
@@ -1473,7 +1576,7 @@ dma dma0 (
 );
 
 // DMA1 channel
-dma dma1 (
+dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma1 (
     .clock		(clock),
     .dmasad_o	(dma1sad_o),
     .dmadad_o	(dma1dad_o),
@@ -1500,7 +1603,7 @@ dma dma1 (
 );
 
 // DMA2 channel
-dma dma2 (
+dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma2 (
     .clock		(clock),
     .dmasad_o	(dma2sad_o),
     .dmadad_o	(dma2dad_o),
@@ -1527,7 +1630,7 @@ dma dma2 (
 );
 
 // DMA3 channel
-dma dma3 (
+dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h0FFFFFFF)) dma3 (
     .clock		(clock),
     .dmasad_o	(dma3sad_o),
     .dmadad_o	(dma3dad_o),

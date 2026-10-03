@@ -29,6 +29,8 @@ module sdram_controller_top (
     input   wire [1:0]  MAS,          // active master size: 00=byte 01=half 10=word
     input   wire        sign_extend,  // CPU sign_f, for byte loads
     input   wire [1:0]  sram_wait,    // WAITCNT[1:0]: 4, 3, 2, or 8 wait edges
+    input   wire        dma_access,   // the beat belongs to a DMA channel
+    input   wire        refresh_ok,   // no new beat can start for 8+ SDRAM clocks
 
 	input   wire [27:0] addr,
     input   wire [31:0] wr_data,
@@ -61,15 +63,20 @@ always @(posedge clock) acc_q <= acc;
 
 // Minimum GBA-visible access length, counted at inverse CPU-clock edges. The
 // first edge after launch loads count 1; the final threshold is visible before
-// the edge that releases `nWAIT`. Cart RAM follows WAITCNT[1:0]; PAK accesses
-// use default non-sequential time.
+// the edge that releases `nWAIT`. Cart RAM follows WAITCNT[1:0]. PAK accesses
+// add no minimum here: the parent times them with its Game Pak model.
 wire [3:0] sram_wait_edges = (sram_wait == 2'b00) ? 4'd4 :
                              (sram_wait == 2'b01) ? 4'd3 :
                              (sram_wait == 2'b10) ? 4'd2 :
                                                     4'd8;
-wire [3:0] min_wait_edges = is_cartram ? sram_wait_edges :
-                            is_ewram   ? (is_word ? 4'd5 : 4'd2) :
-                                         (is_word ? 4'd7 : 4'd4);
+// A DMA consumes `ready` directly rather than through the registered nWAIT,
+// so it needs one more edge for the same bus length (as gamepak_rom's
+// dma_base_wait). The slower auto-precharge controller used to hide this.
+wire [3:0] min_wait_base = is_cartram ? sram_wait_edges :
+                           is_ewram   ? (is_word ? 4'd5 : 4'd2) :
+                                        4'd0;
+wire [3:0] min_wait_edges = (dma_access && min_wait_base != 4'd0)
+                          ? min_wait_base + 4'd1 : min_wait_base;
 reg [3:0] wait_edges = 0;
 always @(posedge clock or negedge nrst)
     if (!nrst)            wait_edges <= 0;
@@ -96,8 +103,17 @@ wire wr_start_fast = beat_start && wr_en;
 // which stores one flash byte per halfword with its erase tag.
 // A word access ignores addr[1:0] (the ARM core rotates misaligned load data
 // itself), so its two half-beats start at the aligned halfword.
+// EWRAM alternates its 2 KiB rows between bank 0 and bank 1 (above cart RAM's
+// rows 0-127 there): with one bank, code touching two nearby rows (LZ77 back
+// references into the previous row, source and destination buffers) reopened
+// a row on every access, and a row miss does not fit the 3-cycle EWRAM access.
+// Mapped index = {bank[1:0], row[12:0], column[9:0]}.
 wire [24:1] haddr = {addr[24:2], addr[1] & ~is_word};
-wire [24:0] mapped_addr = is_ewram   ? {8'b0, haddr[17:1]} :
+wire [16:0] ewram_idx = haddr[17:1];
+wire [24:0] ewram_addr = ewram_idx[10]
+                       ? {2'b01, 1'b1, 6'b0, ewram_idx[16:11], ewram_idx[9:0]}
+                       : {2'b00, 1'b0, 6'b0, ewram_idx[16:11], ewram_idx[9:0]};
+wire [24:0] mapped_addr = is_ewram   ? ewram_addr :
                           is_cartram ? {2'b01, 6'b0, haddr[17:1]} :
                                        {1'b1, haddr[24:1]};
 wire [31:0] mapped_wr_data = is_byte
@@ -155,21 +171,24 @@ wire        core_word      = beat_start ? is_word          : word_r;
 // Read Data
 
 wire [31:0] rd_data_i;
-wire        rd_ready;
-reg [31:0]  rd_data_r = 0;
+wire        rd_last;
 
-always @(posedge clock_sdram or negedge nrst)
-    if (!nrst)         rd_data_r <= 0;
-    else if (rd_ready) rd_data_r <= rd_data_i;
-
+// The core's capture register loads the final halfword on the same SDRAM edge
+// that raises `done_fast` (via `rd_last`) and holds it until the next read
+// captures, which cannot happen before the consumer has taken it. Formatting it
+// directly keeps data and completion on one edge: whichever edge first sees the
+// completion (a CPU or DMA edge, or a clock_n prefetch fill capture, at any
+// latency phase) sees data at least one SDRAM clock old. A registered copy
+// loaded one clock later made a completion seen on that next edge return the
+// previous beat's data on the FPGA, where CPU edges coincide with SDRAM edges.
 // Word loads return the full 32 bits the core assembled (low half in [15:0],
 // high half in [31:16]). Byte loads select the addressed lane of the low half
 // and optionally sign-extend. Halfword loads zero-extend the low half.
-wire [7:0]  rd_byte     = rd_lane_r ? rd_data_r[15:8] : rd_data_r[7:0];
+wire [7:0]  rd_byte     = rd_lane_r ? rd_data_i[15:8] : rd_data_i[7:0];
 wire [31:0] rd_byte_ext = rd_sign_r ? {{24{rd_byte[7]}}, rd_byte} : {24'b0, rd_byte};
-assign rd_data = word_r    ? rd_data_r
+assign rd_data = word_r    ? rd_data_i
                : rd_byte_r ? rd_byte_ext
-               :             {rd_sign_r ? {16{rd_data_r[15]}} : 16'b0, rd_data_r[15:0]};
+               :             {rd_sign_r ? {16{rd_data_i[15]}} : 16'b0, rd_data_i[15:0]};
 
 ///////////////////////////////////////////////////////////////////////
 
@@ -179,25 +198,46 @@ reg core_busy_d = 0;
 always @(posedge clock_sdram or negedge nrst)
     if (!nrst) core_busy_d <= 0;
     else       core_busy_d <= core_busy;
-wire accept    =  core_busy && !core_busy_d;
-wire busy_end  = !core_busy &&  core_busy_d;
+wire accept_raw =  core_busy && !core_busy_d;
+wire busy_end   = !core_busy &&  core_busy_d;
+// `accept` lags the core taking a request by two clocks (registered `busy`,
+// then `core_busy_d`). One clock after a beat start it can only belong to a
+// request taken before that beat (the new one is taken on its start edge at
+// the earliest), so it must not clear or mark the new beat's request.
+reg beat_start_d = 0;
+always @(posedge clock_sdram or negedge nrst)
+    if (!nrst) beat_start_d <= 0;
+    else       beat_start_d <= beat_start;
+wire accept     = accept_raw && !beat_start_d;
 
-// Hold each request until the core accepts it.
+// Hold each request until the core accepts it. A new beat replaces a request
+// the core has not accepted yet: the host withdrew it (a DMA can take the bus
+// in the middle of a CPU access, which the CPU presents again afterwards).
 reg rd_req = 0, wr_req = 0;
 always @(posedge clock_sdram)
     if (!nrst) begin
         rd_req <= 0;
         wr_req <= 0;
+    end else if (beat_start) begin
+        rd_req <= rd_en;
+        wr_req <= wr_en;
     end else begin
-        if (rd_start_fast)                    rd_req <= 1;
-        else if (accept && rd_req)            rd_req <= 0;
-
-        if (wr_start_fast)                    wr_req <= 1;
-        else if (accept && !rd_req && wr_req) wr_req <= 0;
+        if (accept && rd_req)            rd_req <= 0;
+        if (accept && !rd_req && wr_req) wr_req <= 0;
     end
 
-wire rd_en_pulse = rd_req || rd_start_fast;
-wire wr_en_pulse = wr_req || wr_start_fast;
+wire rd_en_pulse = beat_start ? rd_start_fast : rd_req;
+wire wr_en_pulse = beat_start ? wr_start_fast : wr_req;
+
+// The core may still be finishing a withdrawn beat's transaction when the
+// next beat starts. Only the transaction accepted after the current beat
+// started may complete it: otherwise that beat saw `done` (and the old read's
+// data) before its own access ran.
+reg cur_accepted = 0;
+always @(posedge clock_sdram or negedge nrst)
+    if (!nrst)           cur_accepted <= 0;
+    else if (beat_start) cur_accepted <= 0;
+    else if (accept)     cur_accepted <= 1;
 
 //////////////////////////////////////////
 
@@ -206,8 +246,12 @@ reg done_phase = 0;
 always @(posedge clock_sdram or negedge nrst)
     if (!nrst)                               done_fast <= 0;
     else if (rd_start_fast || wr_start_fast) done_fast <= 0;
-    else if (rd_ready || busy_end)           done_fast <= 1;
+    else if ((rd_last || busy_end) && cur_accepted) done_fast <= 1;
 
+// `rd_last` marks the edge that captures the final halfword, so completion is
+// flagged together with the capture (and the data, see rd_data above). With an
+// open-row hit (READ issued on the sampling edge) a halfword completes in two
+// CPU cycles, the WS0 S=1 access length.
 // The falling-edge retime gives the following `clock_n` edge half an SDRAM
 // cycle of setup margin, avoiding the nearly coincident rising edges.
 always @(negedge clock_sdram or negedge nrst)
@@ -229,10 +273,12 @@ sdram_controller sdram_controlleri (
 
     .rd_addr       (core_addr),
     .rd_data       (rd_data_i),
-    .rd_ready      (rd_ready),
+    .rd_ready      (),            // completion uses rd_last
+    .rd_last       (rd_last),
     .rd_enable     (rd_en_pulse),
 
     .busy          (core_busy),
+    .refresh_ok    (refresh_ok),
     .rst_n         (nrst),
     .clk           (clock_sdram),
 

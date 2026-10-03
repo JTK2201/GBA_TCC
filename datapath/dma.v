@@ -20,9 +20,23 @@
 //  channel-qualified special starts are inputs from the synthesis top.
 //  `halt == 1` freezes a memory wait; `priority_hold` pauses a lower-priority
 //  channel without repeating its held bus phase.
+//  SRC_MASK/DST_MASK are the channel's address widths (DMA0 27/27, DMA1-2
+//  28/27, DMA3 28/28 bits): a DMA0 source of 0x08000000 reads 0x00000000. The
+//  loaded addresses are also aligned to the unit size, as the hardware ignores
+//  the low bits.
+//  A Game Pak ROM latches the address on the first (N) access and then serves
+//  sequential accesses from its own incrementing counter, whatever the source
+//  mode. `src_reg` is the channel's source register; `src_addr` (the bus
+//  address) follows the cartridge counter while both stay in ROM, and re-latches
+//  src_reg at a 128 KiB counter wrap, like gamepak_rom.v. A decrementing source
+//  therefore reads ROM data upwards but still leaves ROM on schedule.
+//  Known gap: a burst preempted mid-ROM resumes at the counter, not src_reg.
 // =============================================================================
 
-module dma(
+module dma #(
+    parameter [31:0] SRC_MASK = 32'h0FFFFFFF,
+    parameter [31:0] DST_MASK = 32'h07FFFFFF
+)(
     input wire          clock,
     input wire  [31:0]  dmasad_o, dmadad_o,
     input wire  [15:0]  dmacnt_l_o, dmacnt_h_o,
@@ -70,6 +84,25 @@ reg [1:0] ctrl_timing = 0;      // 0=Immediately, 1=VBlank, 2=HBlank, 3=Special
                                 // DMA0=Prohibited, DMA1/DMA2=Sound FIFO, DMA3=Video Capture
 reg       ctrl_irq = 0;         // 0=Disable, 1=Enable
 wire      dma_en = dmacnt_h_o[15];
+wire [31:0] unit_mask = dmacnt_h_o[10] ? 32'hFFFFFFFC : 32'hFFFFFFFE;
+wire [31:0] src_start = dmasad_o & SRC_MASK & unit_mask;
+wire [31:0] dst_start = dmadad_o & DST_MASK & unit_mask;
+reg  [31:0] src_reg = 0;
+wire [31:0] unit_step = ctrl_type ? 32'd4 : 32'd2;
+reg  [31:0] src_reg_next;
+always @(*) begin
+    case (ctrl_src)
+        2'b01:   src_reg_next = src_reg - unit_step;
+        2'b10:   src_reg_next = src_reg;
+        default: src_reg_next = src_reg + unit_step;   // 2'b11 is illegal
+    endcase
+end
+function automatic in_rom(input [31:0] a);   // 0x08000000-0x0DFFFFFF
+    in_rom = (a[27:25] == 3'b100) || (a[27:25] == 3'b101) || (a[27:25] == 3'b110);
+endfunction
+wire [31:0] rom_counter_next = src_addr + unit_step;
+wire        use_rom_counter  = in_rom(src_addr) && in_rom(src_reg_next) &&
+                               (rom_counter_next[16:0] != 17'd0);
 
 reg [2:0] STATE      = IDLE;
 reg [2:0] NEXT_STATE = IDLE;
@@ -144,6 +177,7 @@ always @(posedge clock) begin
         case (STATE)
             IDLE: begin
                 src_addr <= 32'b0;
+                src_reg  <= 32'b0;
                 dst_addr <= 32'b0;
                 data_o <= 32'b0;
                 wr_en <= 0;
@@ -156,8 +190,9 @@ always @(posedge clock) begin
                 startup_waiting <= 0;
             end
             DMA_SET: begin
-                src_addr <= dmasad_o;
-                dst_addr <= dmadad_o;
+                src_addr <= src_start;
+                src_reg  <= src_start;
+                dst_addr <= dst_start;
                 transf_count <= dmacnt_l_o[13:0];
                 ctrl_dst    <= dmacnt_h_o[6:5];
                 ctrl_src    <= dmacnt_h_o[8:7];
@@ -192,12 +227,8 @@ always @(posedge clock) begin
                 end
             end
             LOAD: begin
-                case (ctrl_src)
-                    2'b00: src_addr <= ctrl_type ? src_addr + 32'd4 : src_addr + 32'd2; 
-                    2'b01: src_addr <= ctrl_type ? src_addr - 32'd4 : src_addr - 32'd2; 
-                    2'b10: src_addr <= src_addr; 
-                    2'b11: src_addr <= ctrl_type ? src_addr + 32'd4 : src_addr + 32'd2; // is illegal
-                endcase
+                src_reg  <= src_reg_next;
+                src_addr <= use_rom_counter ? rom_counter_next : src_reg_next;
 
                 // Each DMA channel owns a 32-bit bus latch. Reads below
                 // 0x02000000 do not update it; a 16-bit valid read duplicates
@@ -236,10 +267,11 @@ always @(posedge clock) begin
                 seq   <= 0;
                 dma_active <= 0;
                 nIRQ   <= !ctrl_irq;
+                src_addr <= src_reg;   // a repeat burst re-latches the register
                 if (ctrl_repeat && (ctrl_timing != 2'b00)) begin
                     transf_count <= dmacnt_l_o[13:0];
                     if (ctrl_dst == 2'b11)
-                        dst_addr <= dmadad_o;
+                        dst_addr <= dst_start;
                 end
             end
         endcase

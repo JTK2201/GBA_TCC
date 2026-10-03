@@ -36,12 +36,17 @@
 //  accepted CPU opcode came from ROM and the foreground bus is free; queued
 //  opcode hits use zero waitstates. Foreground CPU or DMA traffic owns the
 //  single M10K port and updates the internal mask-ROM halfword counter.
+//
+//  TIMING_ONLY = 1 drops the M10K: only `ready` is meaningful (`rdata` is
+//  zero). The SDRAM-backed Game Pak build uses it to time accesses whose data
+//  comes from SDRAM; the bus waits for whichever of the two finishes later.
 // =============================================================================
 
 `timescale 1ns / 1ps
 
 module gamepak_rom #(
-    parameter INIT_FILE = "UNUSED"
+    parameter INIT_FILE = "UNUSED",
+    parameter TIMING_ONLY = 0
 )(
     input  wire        clk,
     input  wire        nrst,
@@ -59,7 +64,10 @@ module gamepak_rom #(
     input  wire [15:0] waitcnt,
 
     output wire [31:0] rdata,
-    output wire        ready
+    output wire        ready,
+    // Edges the WAITCNT model still needs before `ready` (0 when ready, idle,
+    // or a prefetch hit); lets the SDRAM build schedule refresh into the wait.
+    output wire [4:0]  wait_left
 );
 
 localparam SIZE_BYTE = 2'b00;
@@ -219,19 +227,25 @@ wire        rom_rden = (normal_new_beat && rden) || fetch_second_half ||
                        prefetch_rom_request;
 wire [15:0] rom_q;
 
-M10K #(
-    .WIDTH      (16),
-    .DEPTH_POW2 (16),
-    .INIT_FILE  (INIT_FILE)
-) gamepak_storage (
-    .addr    (rom_addr),
-    .byteena (2'b11),
-    .clk     (clk),
-    .data    (16'd0),
-    .wren    (1'b0),
-    .rden    (rom_rden),
-    .q       (rom_q)
-);
+generate
+    if (TIMING_ONLY) begin : generate_no_storage
+        assign rom_q = 16'd0;
+    end else begin : generate_storage
+        M10K #(
+            .WIDTH      (16),
+            .DEPTH_POW2 (16),
+            .INIT_FILE  (INIT_FILE)
+        ) gamepak_storage (
+            .addr    (rom_addr),
+            .byteena (2'b11),
+            .clk     (clk),
+            .data    (16'd0),
+            .wren    (1'b0),
+            .rden    (rom_rden),
+            .q       (rom_q)
+        );
+    end
+endgenerate
 
 always @(posedge clk or negedge nrst) begin
     if (!nrst) begin
@@ -386,6 +400,8 @@ wire timing_ready = wait_edges >= required_wait_r;
 
 assign ready = !access || prefetch_hit || prefetch_hit_r ||
                (!new_beat && data_available && timing_ready);
+assign wait_left = (access && !new_beat && !prefetch_hit_r && !timing_ready)
+                 ? required_wait_r - wait_edges : 5'd0;
 
 wire [7:0] byte_value = addr_r[0] ? rom_q[15:8] : rom_q[7:0];
 wire [31:0] byte_result = sign_extend_r ?

@@ -2,7 +2,7 @@
 //  sdram_controller.v
 //  SDRAM clock-domain command engine for the DE1-SoC 16-bit SDRAM.
 //
-//  OpenCores-derived single-clock controller with initialization, periodic
+//  OpenCores-derived single-clock controller with initialization, deferrable
 //  refresh, activate/read/write/precharge sequencing, and a simple host request
 //  interface. The host side presents halfword addresses. Byte writes use DQM via
 //  `byte_mask`; word transfers (`word == 1`) are performed as two sequential
@@ -10,7 +10,17 @@
 //
 //  `busy` is asserted while the command FSM owns an active read or write
 //  sequence. `rd_ready` pulses when read data is valid; for word reads this is
-//  after the high halfword is captured.
+//  after the high halfword is captured. `rd_last` is high in the state whose
+//  edge captures the final halfword (one clock before `rd_ready`).
+//
+//  Open-row policy: READ/WRITE do not auto-precharge. Each bank keeps its last
+//  row open; an access to the open row issues READ/WRITE straight from IDLE
+//  (the ACT->READ spacing and READ->capture spacing are unchanged), a different
+//  row precharges that bank first (PRE, tRP = 2 clocks, then ACT), and refresh
+//  precharges all banks. `pre_hold` keeps any precharge at least 4 clocks after
+//  the last ACT (tRAS 42 ns) and 5 after the last WRITE (tWR). The high half
+//  of a word access is always in the same row (even column), so it issues its
+//  READ/WRITE directly.
 // =============================================================================
 
 module sdram_controller (
@@ -24,9 +34,10 @@ module sdram_controller (
     rd_addr,
     rd_data,
     rd_ready,
+    rd_last,
     rd_enable,
 
-    busy, rst_n, clk,
+    busy, refresh_ok, rst_n, clk,
 
     /* SDRAM SIDE */
     addr, bank_addr, data, clock_enable, cs_n, ras_n, cas_n, we_n,
@@ -45,13 +56,18 @@ parameter CLK_FREQUENCY = 67;  // Mhz
 parameter REFRESH_TIME =  64;   // ms     (how often we need to refresh)
 parameter REFRESH_COUNT = 8192; // cycles (how many refreshes required per refresh time)
 
-// clk / refresh =  clk / sec
-//                , sec / refbatch
-//                , ref / refbatch
+// Refresh is owed every interval and issued early only when the host
+// reports slack (`refresh_ok`), so it does not delay an access; it is forced
+// once REFRESH_DEBT_MAX are owed. The interval is shortened so that, with at
+// most that many deferred, every 64 ms window still sees REFRESH_COUNT
+// refreshes: 64 ms / (8192 + 8) = 522 clocks at 67 MHz (7.8 us).
+localparam integer REFRESH_DEBT_MAX = 8;
 localparam CYCLES_BETWEEN_REFRESH = ( CLK_FREQUENCY
                                       * 1_000
                                       * REFRESH_TIME
-                                    ) / REFRESH_COUNT;
+                                    ) / (REFRESH_COUNT + REFRESH_DEBT_MAX);
+localparam [9:0] REFRESH_LAST = CYCLES_BETWEEN_REFRESH - 1;
+localparam [3:0] REFRESH_LIMIT = REFRESH_DEBT_MAX;
 
 // STATES - State
 localparam IDLE      = 5'b00000;
@@ -75,12 +91,14 @@ localparam READ_ACT  = 5'b10000,
            READ_NOP1 = 5'b10001,
            READ_CAS  = 5'b10010,
            READ_NOP2 = 5'b10011,
-           READ_READ = 5'b10100;
+           READ_READ = 5'b10100,
+           READ_PRE  = 5'b10101;
 
 localparam WRIT_ACT  = 5'b11000,
            WRIT_NOP1 = 5'b11001,
            WRIT_CAS  = 5'b11010,
-           WRIT_NOP2 = 5'b11011;
+           WRIT_NOP2 = 5'b11011,
+           WRIT_PRE  = 5'b11100;
 
 // Commands              CCRCWBBA
 //                       ESSSE100
@@ -104,8 +122,10 @@ input  [HADDR_WIDTH-1:0]   rd_addr;
 output [31:0]              rd_data;
 input                      rd_enable;
 output                     rd_ready;
+output                     rd_last;
 
 output                     busy;
+input                      refresh_ok;  // host idle long enough for a refresh
 input                      rst_n;
 input                      clk;
 
@@ -146,6 +166,7 @@ assign rd_data        = rd_data_r;
 /* Internal Wiring */
 reg [3:0] state_cnt;
 reg [9:0] refresh_cnt;
+reg [3:0] refresh_debt;
 
 reg [7:0] command;
 reg [4:0] state;
@@ -163,6 +184,20 @@ assign addr           = (state[4] | state == INIT_LOAD) ? addr_r : { {SDRADDR_WI
 
 assign data = (state == WRIT_CAS) ? (beat ? wr_data_r[31:16] : wr_data_r[15:0]) : 16'bz;
 assign rd_ready = rd_ready_r;
+assign rd_last  = (state == READ_READ) && (!word_r || beat);
+
+// Open-row bookkeeping (see header).
+reg  [3:0]           row_open;
+reg  [ROW_WIDTH-1:0] open_row [0:3];
+reg  [2:0]           pre_hold;
+wire                 pre_ok = (pre_hold == 3'd0);
+wire [HADDR_WIDTH-1:0] req_addr = rd_enable ? rd_addr : wr_addr;
+wire [BANK_WIDTH-1:0]  req_bank = req_addr[HADDR_WIDTH-1:HADDR_WIDTH-BANK_WIDTH];
+wire [ROW_WIDTH-1:0]   req_row  = req_addr[HADDR_WIDTH-BANK_WIDTH-1:COL_WIDTH];
+wire                 req_open = row_open[req_bank];
+wire                 req_hit  = req_open && (open_row[req_bank] == req_row);
+wire [BANK_WIDTH-1:0]  cur_bank = haddr_r[HADDR_WIDTH-1:HADDR_WIDTH-BANK_WIDTH];
+wire [ROW_WIDTH-1:0]   cur_row  = haddr_r[HADDR_WIDTH-BANK_WIDTH-1:COL_WIDTH];
 
 // A word access advances to its high half when the low half's terminal state
 // completes (READ_READ, or WRIT_NOP2 once its hold counter expires). `!beat`
@@ -199,7 +234,11 @@ always @ (posedge clk)
     else
       state_cnt <= state_cnt - 1'b1;
 
-    if (wr_enable)
+    // A request is taken only in IDLE (the FSM starts accesses there). The
+    // host keeps a pending request up while an earlier access is still
+    // running; latching it then replaced that access's address, size and
+    // data mid-sequence (e.g. a READ to a bank whose ACT was for another).
+    if (wr_enable && state == IDLE)
       begin
       wr_data_r <= wr_data;
       byte_mask_r <= byte_mask;
@@ -221,7 +260,7 @@ always @ (posedge clk)
     // Address / beat sequencing. A new access latches the base address,
     // captures its size, and clears the beat counter. A word access then
     // advances to the high half (col+1, fresh ACT) when the low half ends.
-    if (rd_enable || wr_enable)
+    if ((rd_enable || wr_enable) && state == IDLE)
       begin
       haddr_r <= rd_enable ? rd_addr : wr_addr;
       word_r  <= word;
@@ -235,15 +274,47 @@ always @ (posedge clk)
 
     end
 
-// Handle refresh counter
+// Row tracking and precharge hold-off.
 always @ (posedge clk)
  if (~rst_n)
-   refresh_cnt <= 10'b0;
+   begin
+   row_open <= 4'b0000;
+   pre_hold <= 3'd0;
+   end
  else
-   if (state == REF_NOP2)
-     refresh_cnt <= 10'b0;
-   else
-     refresh_cnt <= refresh_cnt + 1'b1;
+   begin
+   if (state == READ_ACT || state == WRIT_ACT)
+     begin
+     row_open[cur_bank] <= 1'b1;
+     open_row[cur_bank] <= cur_row;
+     end
+   else if (state == READ_PRE || state == WRIT_PRE)
+     row_open[cur_bank] <= 1'b0;
+   else if (state == REF_PRE || state == INIT_PRE1)
+     row_open <= 4'b0000;
+
+   if (state == READ_ACT || state == WRIT_ACT || state == WRIT_CAS)
+     pre_hold <= 3'd3;
+   else if (!pre_ok)
+     pre_hold <= pre_hold - 1'b1;
+   end
+
+// Handle refresh counter: one refresh owed per interval, one paid per REF.
+wire refresh_tick = refresh_cnt == REFRESH_LAST;
+wire refresh_paid = state == REF_REF;
+wire refresh_due  = (refresh_debt >= REFRESH_LIMIT) ||
+                    ((refresh_debt != 4'd0) && refresh_ok);
+always @ (posedge clk)
+ if (~rst_n)
+   begin
+   refresh_cnt  <= 10'b0;
+   refresh_debt <= 4'd0;
+   end
+ else
+   begin
+   refresh_cnt  <= refresh_tick ? 10'b0 : refresh_cnt + 1'b1;
+   refresh_debt <= refresh_debt + {3'b0, refresh_tick} - {3'b0, refresh_paid};
+   end
 
 
 /* Handle logic for sending addresses to SDRAM based on current state*/
@@ -259,7 +330,12 @@ begin
    bank_addr_r = 2'b00;
    addr_r = {SDRADDR_WIDTH{1'b0}};
 
-   if (state == READ_ACT | state == WRIT_ACT)
+   if (state == READ_PRE | state == WRIT_PRE)
+     begin
+     // Single-bank precharge: A10 = 0.
+     bank_addr_r = haddr_r[HADDR_WIDTH-1:HADDR_WIDTH-(BANK_WIDTH)];
+     end
+   else if (state == READ_ACT | state == WRIT_ACT)
      begin
      bank_addr_r = haddr_r[HADDR_WIDTH-1:HADDR_WIDTH-(BANK_WIDTH)];
      addr_r = haddr_r[HADDR_WIDTH-(BANK_WIDTH+1):HADDR_WIDTH-(BANK_WIDTH+ROW_WIDTH)];
@@ -277,12 +353,12 @@ begin
 
      // Set CAS address to:
      //   0s,
-     //   1 (A10 is always for auto precharge),
+     //   0 (A10: no auto precharge, the row stays open),
      //   0s,
      //   column address
      addr_r = {
                {SDRADDR_WIDTH-(11){1'b0}},
-               1'b1,                       /* A10 */
+               1'b0,                       /* A10 */
                {10-COL_WIDTH{1'b0}},
                haddr_r[COL_WIDTH-1:0]
               };
@@ -305,22 +381,45 @@ begin
    command_nxt = CMD_NOP;
    if (state == IDLE)
         // Monitor for refresh or hold
-        if (refresh_cnt >= CYCLES_BETWEEN_REFRESH)
+        if (refresh_due)
           begin
-          // Every READ/WRITE uses auto-precharge, so all banks are closed by
-          // IDLE. Issue refresh directly and avoid an unnecessary PALL delay.
-          next = REF_REF;
-          command_nxt = CMD_REF;
+          // Refresh needs every bank closed: precharge all first (PALL, then
+          // REF two clocks later) when a row is open.
+          if (row_open == 4'b0000)
+            begin
+            next = REF_REF;
+            command_nxt = CMD_REF;
+            end
+          else if (pre_ok)
+            begin
+            next = REF_PRE;
+            command_nxt = CMD_PALL;
+            end
+          else
+            next = IDLE;
           end
-        else if (rd_enable)
+        else if (rd_enable || wr_enable)
           begin
-          next = READ_ACT;
-          command_nxt = CMD_BACT;
-          end
-        else if (wr_enable)
-          begin
-          next = WRIT_ACT;
-          command_nxt = CMD_BACT;
+          if (req_hit)
+            begin
+            next = rd_enable ? READ_CAS : WRIT_CAS;
+            command_nxt = rd_enable ? CMD_READ : CMD_WRIT;
+            end
+          else if (!req_open)
+            begin
+            next = rd_enable ? READ_ACT : WRIT_ACT;
+            command_nxt = CMD_BACT;
+            end
+          else if (pre_ok)
+            begin
+            // Row miss: precharge this bank (A10 = 0 from the address mux),
+            // held two clocks (tRP) before the ACT.
+            next = rd_enable ? READ_PRE : WRIT_PRE;
+            command_nxt = CMD_PALL;
+            state_cnt_nxt = 4'd1;
+            end
+          else
+            next = IDLE;
           end
         else
           begin
@@ -391,6 +490,18 @@ begin
             end
           // REF_NOP2: default - IDLE
 
+          // ROW MISS: PRE, one more clock (tRP = 2), then ACT.
+          READ_PRE:
+            begin
+            next = READ_ACT;
+            command_nxt = CMD_BACT;
+            end
+          WRIT_PRE:
+            begin
+            next = WRIT_ACT;
+            command_nxt = CMD_BACT;
+            end
+
           // WRITE
           WRIT_ACT:
             begin
@@ -408,11 +519,11 @@ begin
             state_cnt_nxt = 4'd1;
             end
           WRIT_NOP2:
-            // Word access: re-activate for the high half; else finish.
+            // Word access: the high half is in the open row; else finish.
             if (word_r && !beat)
               begin
-              next = WRIT_ACT;
-              command_nxt = CMD_BACT;
+              next = WRIT_CAS;
+              command_nxt = CMD_WRIT;
               end
             else
               next = IDLE;
@@ -438,11 +549,11 @@ begin
             next = READ_READ;
             end
           READ_READ:
-            // Word access: re-activate for the high half; else finish.
+            // Word access: the high half is in the open row; else finish.
             if (word_r && !beat)
               begin
-              next = READ_ACT;
-              command_nxt = CMD_BACT;
+              next = READ_CAS;
+              command_nxt = CMD_READ;
               end
             else
               next = IDLE;
@@ -454,9 +565,9 @@ begin
           endcase
       else
         begin
-        // Counter Not Reached - HOLD
+        // Counter Not Reached - HOLD (a held PRE state issues NOP)
         next = state;
-        command_nxt = command;
+        command_nxt = (state == READ_PRE || state == WRIT_PRE) ? CMD_NOP : command;
         end
 end
 

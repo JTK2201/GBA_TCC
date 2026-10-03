@@ -15,9 +15,14 @@
 //  both the current and cycle-40-latched enables. It excludes force blank.
 //  `display_access_bg` qualifies renderer prefetches, while
 //  `display_contention_bg` reports whether the same request occupies the
-//  CPU/DMA-visible VRAM slot. Affine-reference write pulses mark the internal
-//  BG2/BG3 coordinates for reload at the next scanline latch; vertical mosaic
-//  and scanline/frame progression update those coordinates. Text tile-data
+//  CPU/DMA-visible VRAM slot. Text layers instead run on
+//  `display_text_enable_bg` and fetch on `display_text_access_bg` (latched
+//  enables without the live bit), so a mid-line enable finds its tiles
+//  already fetched; affine/bitmap layers keep the live gating because their
+//  internal reference points must not advance while hidden. Affine-reference
+//  write pulses mark the internal BG2/BG3 coordinates for reload at the next
+//  scanline latch; vertical mosaic and scanline/frame progression update those
+//  coordinates. Text tile-data
 //  reads already armed at the visible cutoff are allowed to finish in HBlank.
 // =============================================================================
 module bg_renderer (
@@ -31,6 +36,8 @@ module bg_renderer (
     input      [3:0]                 display_effective_enable_bg,
     input      [3:0]                 display_access_bg,
     input      [3:0]                 display_contention_bg,
+    input      [3:0]                 display_text_enable_bg,
+    input      [3:0]                 display_text_access_bg,
 
     input      [7:0]                 bg_size,
     input      [3:0]                 bg_affine_wrap,
@@ -127,6 +134,14 @@ module bg_renderer (
     reg [3:0]                      fifo_enqueue_fire;
     reg [3:0]                      fifo_dequeue_fire;
     reg [7:0]                      pixels_color_i     [0:3];
+
+    // VRAM runs on the inverse clock: a read issued in tick t is returned at
+    // mid-tick t and replaced at mid-tick t+1 by the next layer's read. Text
+    // captures commit at the end of PHASE_USE (tick t+1), after that
+    // replacement, so they use this copy taken at the start of tick t+1.
+    // Affine/bitmap paths keep the live port (their USE-cycle capture takes the
+    // read issued in USE).
+    reg [15:0]                     text_read_data;
 
     wire [1:0]                     bg_size_i          [0:3];
     wire                           bg_affine_wrap_i   [0:3];
@@ -283,10 +298,10 @@ module bg_renderer (
         affine_selected = 2'b00;
         bitmap_selected = 1'b0;
         case (display_mode)
-            3'd0: regular_selected = display_enable_bg;
+            3'd0: regular_selected = display_text_enable_bg;
             3'd1: begin
-                regular_selected[0] = display_enable_bg[0];
-                regular_selected[1] = display_enable_bg[1];
+                regular_selected[0] = display_text_enable_bg[0];
+                regular_selected[1] = display_text_enable_bg[1];
                 affine_selected[0] = display_enable_bg[2];
             end
             3'd2: begin
@@ -393,7 +408,7 @@ module bg_renderer (
         for (i = 0; i < 4; i = i + 1) begin
             if (regular_selected[i] && enable && layer_active[i]
                 && (state[i] == PHASE_REQUEST)) begin
-                if (display_access_bg[i] && (tile_stage[i] == 3'd0)
+                if (display_text_access_bg[i] && (tile_stage[i] == 3'd0)
                     && (tick <= 11'd1005)) begin
                     vram_read = 1'b1;
                     vram_contention = display_contention_bg[i];
@@ -401,7 +416,7 @@ module bg_renderer (
                         bg_screen_base_i[i], bg_size_i[i], regular_x[i], regular_y[i]
                     );
                 end
-                if (display_access_bg[i] && regular_fetch_4bpp[i]) begin
+                if (display_text_access_bg[i] && regular_fetch_4bpp[i]) begin
                     vram_address = regular_4bpp_address(
                         bg_char_base_i[i], layer_tile[i], layer_flip_x[i],
                         layer_flip_y[i], regular_y[i], tile_stage[i]
@@ -410,7 +425,7 @@ module bg_renderer (
                     vram_contention = vram_read
                         && display_contention_bg[i];
                 end
-                if (display_access_bg[i] && regular_fetch_8bpp[i]) begin
+                if (display_text_access_bg[i] && regular_fetch_8bpp[i]) begin
                     vram_address = regular_8bpp_address(
                         bg_char_base_i[i], layer_tile[i], layer_flip_x[i],
                         layer_flip_y[i], regular_y[i], tile_stage[i]
@@ -506,6 +521,8 @@ module bg_renderer (
         end
     end
 
+    always @(posedge clock) text_read_data <= vram_read_data;
+
     // Sequential datapath actions controlled by the registered state.
     always @(posedge clock) begin : sequential_1
         integer i;
@@ -558,40 +575,40 @@ module bg_renderer (
                         if (state[i] == PHASE_USE) begin
                             layer_pos[i] <= layer_pos[i] + 8'd1;
                             if (tile_stage[i] == 3'd0) begin
-                                layer_palette_bank[i] <= vram_read_data[15:12];
-                                layer_flip_y[i] <= vram_read_data[11];
-                                layer_flip_x[i] <= vram_read_data[10];
-                                layer_tile[i] <= vram_read_data[9:0];
+                                layer_palette_bank[i] <= text_read_data[15:12];
+                                layer_flip_y[i] <= text_read_data[11];
+                                layer_flip_x[i] <= text_read_data[10];
+                                layer_tile[i] <= text_read_data[9:0];
                             end
 
                             if (regular_fetch_4bpp[i]) begin
                                 layer_pixel_opaque[i][0] <= (layer_flip_x[i]
-                                    ? vram_read_data[15:12] : vram_read_data[3:0]) != 4'd0;
+                                    ? text_read_data[15:12] : text_read_data[3:0]) != 4'd0;
                                 layer_pixel_opaque[i][1] <= (layer_flip_x[i]
-                                    ? vram_read_data[11:8] : vram_read_data[7:4]) != 4'd0;
+                                    ? text_read_data[11:8] : text_read_data[7:4]) != 4'd0;
                                 layer_pixel_opaque[i][2] <= (layer_flip_x[i]
-                                    ? vram_read_data[7:4] : vram_read_data[11:8]) != 4'd0;
+                                    ? text_read_data[7:4] : text_read_data[11:8]) != 4'd0;
                                 layer_pixel_opaque[i][3] <= (layer_flip_x[i]
-                                    ? vram_read_data[3:0] : vram_read_data[15:12]) != 4'd0;
+                                    ? text_read_data[3:0] : text_read_data[15:12]) != 4'd0;
                                 layer_pixel_color[i][0] <= {layer_palette_bank[i],
-                                    layer_flip_x[i] ? vram_read_data[15:12] : vram_read_data[3:0]};
+                                    layer_flip_x[i] ? text_read_data[15:12] : text_read_data[3:0]};
                                 layer_pixel_color[i][1] <= {layer_palette_bank[i],
-                                    layer_flip_x[i] ? vram_read_data[11:8] : vram_read_data[7:4]};
+                                    layer_flip_x[i] ? text_read_data[11:8] : text_read_data[7:4]};
                                 layer_pixel_color[i][2] <= {layer_palette_bank[i],
-                                    layer_flip_x[i] ? vram_read_data[7:4] : vram_read_data[11:8]};
+                                    layer_flip_x[i] ? text_read_data[7:4] : text_read_data[11:8]};
                                 layer_pixel_color[i][3] <= {layer_palette_bank[i],
-                                    layer_flip_x[i] ? vram_read_data[3:0] : vram_read_data[15:12]};
+                                    layer_flip_x[i] ? text_read_data[3:0] : text_read_data[15:12]};
                             end
 
                             if (regular_fetch_8bpp[i]) begin
                                 layer_pixel_opaque[i][0] <= (layer_flip_x[i]
-                                    ? vram_read_data[15:8] : vram_read_data[7:0]) != 8'd0;
+                                    ? text_read_data[15:8] : text_read_data[7:0]) != 8'd0;
                                 layer_pixel_opaque[i][1] <= (layer_flip_x[i]
-                                    ? vram_read_data[7:0] : vram_read_data[15:8]) != 8'd0;
+                                    ? text_read_data[7:0] : text_read_data[15:8]) != 8'd0;
                                 layer_pixel_color[i][0] <= layer_flip_x[i]
-                                    ? vram_read_data[15:8] : vram_read_data[7:0];
+                                    ? text_read_data[15:8] : text_read_data[7:0];
                                 layer_pixel_color[i][1] <= layer_flip_x[i]
-                                    ? vram_read_data[7:0] : vram_read_data[15:8];
+                                    ? text_read_data[7:0] : text_read_data[15:8];
                             end
                         end
                     end

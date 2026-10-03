@@ -171,6 +171,13 @@ module ppu (
     wire [3:0] display_access_bg = display_enable_bg
         & dispcnt_fetch_latch[3:0]
         & {4{!display_force_blank && !dispcnt_fetch_latch[5]}};
+    // Text BGs run and fetch on the latched enable alone, so a live enable
+    // written mid-line shows correctly fetched pixels from that point on (mGBA
+    // "Layer toggle 2"); the compositor still shows only live & latched layers.
+    // CPU/DMA contention stays on display_contention_bg.
+    wire [3:0] display_text_enable_bg = dispcnt_fetch_latch[3:0];
+    wire [3:0] display_text_access_bg = dispcnt_fetch_latch[3:0]
+        & {4{!display_force_blank && !dispcnt_fetch_latch[5]}};
 
     // Ppu deliberately asserts the video hblank output one clock after
     // its internal DISPSTAT hblank boundary.  Its video vblank output remains
@@ -286,6 +293,8 @@ module ppu (
         .display_enable_bg(display_enable_bg),
         .display_effective_enable_bg(effective_enable_bg),
         .display_access_bg(display_access_bg),
+        .display_text_enable_bg(display_text_enable_bg),
+        .display_text_access_bg(display_text_access_bg),
         .display_contention_bg(display_contention_bg),
         .bg_size(bg_size),
         .bg_affine_wrap(bg_affine_wrap),

@@ -363,6 +363,52 @@ module io_registers (
     wire we_hi_b1 = write_en & byteena[3];
 
     // -------------------------------------------------------------------------
+    //  Serial: Normal-mode transfers with the internal clock
+    //  With no link partner only the internal-clock Normal mode completes: a
+    //  SIOCNT write setting START (bit 7) with bit 0 = 1 runs 8 or 32 bits
+    //  (bit 12) at 64 or 8 cycles per bit (bit 1 = 256 KHz / 2 MHz), then
+    //  clears START and, if bit 14 is set, requests the serial IRQ, 6 cycles
+    //  after the last bit (fixed latency measured against the mGBA suite's
+    //  hardware SIO timing table, whose IRQ path the timer tests match). Data
+    //  registers are left as written. Other modes wait forever, as on
+    //  hardware without a cable.
+    // -------------------------------------------------------------------------
+    wire [15:0] sio_cnt_new = {we_lo_b1 ? wdata_shifted[15:8] : regs[HW_SCCNT_L][15:8],
+                               wdata_shifted[7:0]};
+    wire        sio_start = write_en && we_lo_b0 && (hw_idx_lo == HW_SCCNT_L) &&
+                            sio_cnt_new[7] && sio_cnt_new[0] &&
+                            !sio_cnt_new[13] && !regs[HW_R][15];
+    reg  [11:0] sio_count = 12'd0;
+    reg         sio_busy = 1'b0;
+    reg         sio_irq = 1'b0;
+    wire        sio_done = sio_busy && (sio_count == 12'd0);
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            sio_busy  <= 1'b0;
+            sio_count <= 12'd0;
+            sio_irq   <= 1'b0;
+        end else begin
+            sio_irq <= sio_done && regs[HW_SCCNT_L][14];
+            if (sio_start) begin
+                sio_busy  <= 1'b1;
+                case ({sio_cnt_new[12], sio_cnt_new[1]})
+                    2'b00: sio_count <= 12'd517;    //  8 bits x 64 + 6 - 1
+                    2'b01: sio_count <= 12'd69;     //  8 bits x 8  + 6 - 1
+                    2'b10: sio_count <= 12'd2053;   // 32 bits x 64 + 6 - 1
+                    2'b11: sio_count <= 12'd261;    // 32 bits x 8  + 6 - 1
+                endcase
+            end else if (sio_done) begin
+                sio_busy <= 1'b0;
+            end else if (sio_busy) begin
+                sio_count <= sio_count - 12'd1;
+            end
+        end
+    end
+
+    wire [13:0] irq_set = irq_request_i | {6'd0, sio_irq, 7'd0};
+
+    // -------------------------------------------------------------------------
     //  IF (write-1-clear)
     // -------------------------------------------------------------------------
     wire        writes_if_lo  = we_lo_b0 | we_lo_b1;
@@ -380,14 +426,14 @@ module io_registers (
             if_r <= 16'h0;
         end else begin
             // hardware sets first ...
-            if_r[13:0] <= if_r[13:0] | irq_request_i;
+            if_r[13:0] <= if_r[13:0] | irq_set;
             // ... then CPU 1-bits clear (per byte enable)
             if (writes_if) begin
                 if (if_clr_be[0])
-                    if_r[7:0]  <= (if_r[7:0]  | {2'b0, irq_request_i[7:0] & 8'hFF})
+                    if_r[7:0]  <= (if_r[7:0]  | irq_set[7:0])
                                 & ~if_clr_value[7:0];
                 if (if_clr_be[1])
-                    if_r[15:8] <= (if_r[15:8] | {2'b00, irq_request_i[13:8]})
+                    if_r[15:8] <= (if_r[15:8] | {2'b00, irq_set[13:8]})
                                 & ~if_clr_value[15:8];
             end
         end
@@ -472,6 +518,7 @@ module io_registers (
         if (dma_disable_i[1]) regs[HW_DMA1CNT_H][15] <= 1'b0;
         if (dma_disable_i[2]) regs[HW_DMA2CNT_H][15] <= 1'b0;
         if (dma_disable_i[3]) regs[HW_DMA3CNT_H][15] <= 1'b0;
+        if (sio_done) regs[HW_SCCNT_L][7] <= 1'b0;
     end
 
     // POSTFLG/HALTCNT respond only while the last accepted CPU opcode came
@@ -594,8 +641,8 @@ module io_registers (
                                             vblank_value};
                 HW_SOUNDCNT_X:read_hword = {base[15:4],
                                             sound_status_value};
-                HW_SCD0:      read_hword = serial0_value;
-                HW_SCD1:      read_hword = serial1_value;
+                // SCD0/SCD1 (SIODATA32) read back what was written; no
+                // link partner ever shifts data in.
                 HW_SCD2:      read_hword = serial2_value;
                 HW_SCD3:      read_hword = serial3_value;
                 HW_TM0D:      read_hword = timer0_count_value;
@@ -615,13 +662,20 @@ module io_registers (
     // How a halfword reads back (GBATEK, the mGBA suite's I/O read table and
     // NanoBoyAdvance): {open bus, zero, readable-bit mask}. Write-only and
     // unused halfwords read the CPU open bus; a few unused ones read 0.
-    // In the serial/JOY block only 0x136/0x142/0x15A (read 0) and KEYCNT
-    // (mask) are classified; the SIO/JOY registers read back what was written.
+    // Serial registers depend on the mode set by SIOCNT (sc) and RCNT (rc):
+    // SIODATA32 reads back only in Normal-32 mode, SIODATA8 reads 0 in UART
+    // mode, and RCNT's SC/SD/SI/SO bits read per mode (mGBA suite SIO table).
+    // JOYCNT's flags never set (no JOY bus), and JOY_RECV/TRANS read 0.
     function automatic [17:0] read_class;
         input [8:0] idx;
+        input [15:0] sc;
+        input [15:0] rc;
         reg [9:0] a;
+        reg       uart, normal32;
         begin
             a = {idx, 1'b0};
+            uart     = !rc[15] && (sc[13:12] == 2'b11);
+            normal32 = !rc[15] && (sc[13:12] == 2'b01);
             read_class = {2'b00, 16'hFFFF};
             if ((a >= 10'h010 && a <= 10'h046) || a == 10'h04C || a == 10'h04E ||
                 (a >= 10'h054 && a <= 10'h05E) || a == 10'h08C || a == 10'h08E ||
@@ -634,8 +688,16 @@ module io_registers (
             else case (a)
                 10'h066, 10'h06A, 10'h06E, 10'h076, 10'h07A, 10'h07E, 10'h086, 10'h08A,
                 10'h0B8, 10'h0C4, 10'h0D0, 10'h0DC,
-                10'h136, 10'h142, 10'h15A, 10'h206, 10'h20A, 10'h302:
+                10'h124, 10'h126, 10'h136, 10'h142, 10'h150, 10'h152,
+                10'h154, 10'h156, 10'h15A, 10'h206, 10'h20A, 10'h302:
                          read_class = {2'b01, 16'h0000};
+                10'h120, 10'h122:                          // SIODATA32
+                         read_class = {2'b00, normal32 ? 16'hFFFF : 16'h0000};
+                10'h128: read_class = {2'b00, uart ? 16'h7FAF : 16'h7F8F}; // SIOCNT
+                10'h12A: read_class = {2'b00, uart ? 16'h0000 : 16'hFFFF}; // SIODATA8
+                10'h134: read_class = {2'b00, (rc[15:14] == 2'b11) ? 16'hC1FC :   // RCNT
+                                              (rc[15] || sc[13]) ? 16'hC1FF : 16'hC1F5};
+                10'h140: read_class = {2'b00, 16'h0040};   // JOYCNT
                 10'h002: read_class = {2'b00, 16'h0001};   // GREENSWAP
                 10'h008, 10'h00A:
                          read_class = {2'b00, 16'hDFFF};   // BG0CNT, BG1CNT
@@ -683,8 +745,8 @@ module io_registers (
         tm0_count_i, tm0_control_i, tm1_count_i, tm1_control_i,
         tm2_count_i, tm2_control_i, tm3_count_i, tm3_control_i, postflg_r
     );
-    wire [17:0] class_lo = read_class(hw_idx_lo_q);
-    wire [17:0] class_hi = read_class(hw_idx_hi_q);
+    wire [17:0] class_lo = read_class(hw_idx_lo_q, regs[HW_SCCNT_L], regs[HW_R]);
+    wire [17:0] class_hi = read_class(hw_idx_hi_q, regs[HW_SCCNT_L], regs[HW_R]);
     wire [15:0] rd_lo_q = class_lo[17] ? open_bus_q[15:0]  : (rd_lo_base & class_lo[15:0]);
     wire [15:0] rd_hi_q = class_hi[17] ? open_bus_q[31:16] : (rd_hi_base & class_hi[15:0]);
     wire [31:0] normal_rd_word = {rd_hi_q, rd_lo_q};
