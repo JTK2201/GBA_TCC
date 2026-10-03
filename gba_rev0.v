@@ -144,6 +144,16 @@ localparam SDCARD_LOADER_EN = USE_SDCARD_LOADER && !USE_ONCHIP_GAMEPAK;
 // (code/memory/cart_flash.v). FORCE_FLASH1M selects it regardless -- for
 // simulations that preload SDRAM without the loader.
 parameter FORCE_FLASH1M = 1'b0;
+// Game Pak GPIO + S-3511A RTC at 0x080000C4 (code/memory/cart_rtc.v), enabled
+// when the loaded ROM carries the "SIIRTC_V" tag (Pokemon R/S/E). FORCE_RTC
+// enables it regardless, for builds without the loader.
+parameter FORCE_RTC = 1'b0;
+// LCD adapter (code/lcd/lcd_top.v). LCD_FRAMEBUF: 1 = double frame buffer
+// streamed in the panel's native scan order (~152 M10K, no diagonal tear);
+// 0 = row FIFO, landscape order. LCD_TE_EN (frame buffer only): 1 = panel TE
+// on GPIO_0[20] gates stream starts (tear-free); 0 = TE off, free-running.
+parameter LCD_FRAMEBUF = 1;
+parameter LCD_TE_EN    = 1;
 
 //=======================================================
 //  REG/WIRE declarations
@@ -180,6 +190,7 @@ wire [31:0] loader_sdram_wdata;
 wire        loader_sdram_wr_en;
 wire        loader_flash512, loader_save_none;
 wire        loader_flash1m;        // ROM uses FLASH1M saves (valid once done)
+wire        loader_rtc;            // ROM uses the cartridge RTC (valid once done)
 
 // CPU-side reset: held until the whole ROM is in SDRAM. The SDRAM controller,
 // the LCD stack, the input synchronizers, and the debug monitors stay on the
@@ -874,9 +885,33 @@ wire [31:0] rom_bus_data =
     (MAS == 2'b10) ? {addr_bus[16:2], 1'b1, addr_bus[16:2], 1'b0} :
     (MAS == 2'b01) ? {{16{sign_extend & rom_bus_half[15]}}, rom_bus_half} :
                      {{24{sign_extend & rom_bus_byte[7]}}, rom_bus_byte};
-assign data_pakrom = USE_ONCHIP_GAMEPAK ? data_gamepak :
-                     rom_open_bus ? rom_bus_data :
-                     pf_serve     ? pf_rdata     : data_sdram;
+wire [31:0] data_pak_mem = USE_ONCHIP_GAMEPAK ? data_gamepak :
+                           rom_open_bus ? rom_bus_data :
+                           pf_serve     ? pf_rdata     : data_sdram;
+
+// Game Pak GPIO/RTC. Stores and loads keep the normal Game Pak access (SDRAM
+// handshake, WAITCNT timing); readable GPIO registers replace the load data.
+// Its state advances on the same accepted-cycle condition as cart_flash.
+wire        rtc_rd_hit;
+wire [31:0] rtc_rd_data;
+
+cart_rtc cart_rtc (
+    .clock       (clock),
+    .nrst        (sys_nrst),
+    .enable      (loader_rtc || FORCE_RTC),
+    .cycle_done  (bus_request && ((|dma_active) ? mem_ready : nWAIT)),
+    .addr        (addr_bus[27:0]),
+    .MAS         (MAS),
+    .sign_extend (sign_extend),
+    .wr_data     (data_bus),
+    .rd          (rden_pakrom),
+    .wr          (we_pakrom),
+    .rom_data    (data_pak_mem),
+    .rd_hit      (rtc_rd_hit),
+    .rd_data     (rtc_rd_data)
+);
+
+assign data_pakrom = rtc_rd_hit ? rtc_rd_data : data_pak_mem;
 assign data_ewram = data_sdram;
 
 bios #(
@@ -1301,7 +1336,9 @@ wire [15:0] lcd_db;
 lcd_top #(
     .HRES (16'd480),
     .VRES (16'd320),
-    .NBUF (32)
+    .NBUF (32),
+    .FRAMEBUF (LCD_FRAMEBUF),
+    .TE_EN    (LCD_TE_EN)
 ) u_lcd (
     .clk_ppu       (clock_cpu),
     .clk_lcd       (clock_sdram),
@@ -1316,6 +1353,7 @@ lcd_top #(
     .lcd_dcx       (lcd_dcx),
     .lcd_wrx       (lcd_wrx),
     .lcd_rst_n     (lcd_rst_n),
+    .lcd_te        (GPIO_0[20]),          // panel TE / FMARK (FPC pin 8); QSF weak pull-up if unwired
     .lcd_db        (lcd_db),
     .init_done     (lcd_init_done)
 );
@@ -1325,7 +1363,7 @@ assign GPIO_0[16]   = lcd_csx;
 assign GPIO_0[17]   = lcd_dcx;
 assign GPIO_0[18]   = lcd_wrx;
 assign GPIO_0[19]   = lcd_rst_n;
-// GPIO_0[35:20] left unassigned.
+// GPIO_0[20] is the panel TE input (read only, never driven); GPIO_0[35:21] left unassigned.
 
 // ---------------------------------------------------------------------------
 // Boot-time microSD ROM loader (CatalexV1.0 module, SPI mode, raw sectors).
@@ -1358,7 +1396,8 @@ generate
             .init_diag     (loader_init_diag),
             .save_flash1m  (loader_flash1m),
             .save_flash512 (loader_flash512),
-            .save_none     (loader_save_none)
+            .save_none     (loader_save_none),
+            .rtc_present   (loader_rtc)
         );
 
         assign GPIO_1[0] = sd_cs_n;
@@ -1375,6 +1414,7 @@ generate
         assign loader_flash1m     = 1'b0;
         assign loader_flash512    = 1'b0;
         assign loader_save_none   = 1'b0;
+        assign loader_rtc         = 1'b0;
         assign loader_sdram_addr  = 28'd0;
         assign loader_sdram_wdata = 32'd0;
         assign loader_sdram_wr_en = 1'b0;

@@ -1,4 +1,7 @@
 module lcd_initializer #(
+    parameter [7:0]  MADCTL     = 8'h28,        // 0x36 parameter: 0x28 = MV+BGR (landscape),
+                                                // 0x08 = BGR (native portrait scan order)
+    parameter        TE_EN      = 1'b0,         // 1 = 0x35 TE on (V-blank only), 0 = 0x34 TE off
     // ILI9488 power-up delays, in `clk` cycles. Defaults are sized for a 68 MHz clk
     // (reset-low 10 ms, reset-release 120 ms, sleep-out 120 ms, display-on 20 ms).
     // Testbenches override these with tiny values for fast simulation.
@@ -206,7 +209,8 @@ module lcd_initializer #(
                         5'd12: begin cmd_r <= 8'h36; param_count <= 4'd1;end // MADCTL
                         5'd13: begin cmd_r <= 8'h3A; param_count <= 4'd1;end // COLMOD
                         5'd14: begin cmd_r <= 8'h20; param_count <= 4'd0;end // Inversion off (8'h21 for Inversion on)
-                        5'd15: begin cmd_r <= 8'h34; param_count <= 4'd0;end // TE off
+                        5'd15: if (TE_EN) begin cmd_r <= 8'h35; param_count <= 4'd1; end // TE on (param 0x00: V-blank only)
+                               else       begin cmd_r <= 8'h34; param_count <= 4'd0; end // TE off
                         5'd16: begin cmd_r <= 8'h11; param_count <= 4'd0; wait_count <= T_SLEEP; end // Sleep out
                         5'd17: begin cmd_r <= 8'h38; param_count <= 4'd0;end // Idle mode off
                         5'd18: begin cmd_r <= 8'h13; param_count <= 4'd0;end // Normal display mode
@@ -230,8 +234,9 @@ module lcd_initializer #(
                         5'd10: param_r <= params_B6[param_i];
                         5'd11: param_r <= params_B7;
                         5'd12: param_r <= params_F7[param_i];
-                        5'd13: param_r <= 8'h28; // MADCTL: MV+BGR (MX removed: it flipped the landscape image vertically)
+                        5'd13: param_r <= MADCTL; // MADCTL (0x28 = MV+BGR; MX removed: it flipped the landscape image vertically)
                         5'd14: param_r <= 8'h55; // COLMOD: parallel RGB565
+                        5'd16: param_r <= 8'h00; // TE mode 0: TE high during V-blank only
                         default: param_r <= 8'h0;
                     endcase
                 end

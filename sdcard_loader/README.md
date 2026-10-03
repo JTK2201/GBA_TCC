@@ -69,6 +69,7 @@ rom_length[31:0]                    out   valid from loader_done onward
 save_flash1m                        out   ROM carries "FLASH1M_V"; valid from loader_done
 save_flash512                       out   ROM carries "FLASH_V"/"FLASH512_V"
 save_none                           out   no supported save signature found
+rtc_present                         out   ROM carries "SIIRTC_V" (cartridge RTC); valid from loader_done
 ```
 
 Key contract points:
@@ -207,6 +208,9 @@ The SD loader scans ROM bytes for save-library signatures. `FLASH1M_V` selects
 selects 32 KiB SRAM. FLASH1M takes precedence over FLASH512, which takes precedence
 over SRAM. An untagged ROM gets absent-save behavior: reads return `0xFF` and writes
 are discarded. EEPROM is not implemented.
+
+The same scan sets `rtc_present` for the Seiko RTC library tag `SIIRTC_V`, which
+enables the Game Pak GPIO/RTC emulation (`code/memory/cart_rtc.v`) at 0x080000C4.
 
 - **SRAM:** mirrors every 32 KiB, including the `0x0F` aperture. After the ROM
   checksum passes, the loader fills its 16,384 SDRAM halfwords with `0xFFFF`.

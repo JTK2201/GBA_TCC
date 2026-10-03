@@ -2,6 +2,16 @@ module lcd_top #(
     parameter [15:0]  HRES = 16'd480,  // LCD landscape width  (GBA 240 * 2)
     parameter [15:0]  VRES = 16'd320,  // LCD landscape height (GBA 160 * 2)
     parameter integer NBUF = 32,       // row-FIFO depth (2^k >= 4); sim measured peak backlog 24
+    // 0 = row FIFO (lcd_writer_fifo): landscape write order (MADCTL MV=1); tears diagonally
+    //     because the write runs across the panel's native (portrait) scan.
+    // 1 = double frame buffer (lcd_writer_dbuf, ~152 M10K): streams in native order (MADCTL MV=0,
+    //     window VRES x HRES), so the write runs parallel to the scan.
+    parameter integer FRAMEBUF = 0,
+    // FRAMEBUF=1 only: 1 = panel TE on (0x35) and streams start through the TE gate below;
+    // 0 = TE off (0x34) and streams start free-running (may tear). Ignored with FRAMEBUF=0.
+    parameter integer TE_EN = 1,
+    // FRAMEBUF=1 only: margin (clk_lcd cycles) added to the computed late-start bound (see TE gate).
+    parameter integer TE_MARGIN = 34000,   // 0.5 ms @ 68 MHz
     // ILI9488 init delays (clk_lcd cycles); defaults sized for 68 MHz. TBs override for fast sim.
     parameter [31:0]  T_RST_LOW  = 32'd680000,   // 10 ms  @ 68 MHz
     parameter [31:0]  T_RST_WAIT = 32'd8160000,  // 120 ms @ 68 MHz
@@ -25,6 +35,7 @@ module lcd_top #(
     output wire        lcd_dcx,     // 0 = command, 1 = parameter/pixel
     output wire        lcd_wrx,     // rising edge latches lcd_db
     output wire        lcd_rst_n,   // panel reset, active low
+    input  wire        lcd_te,      // panel TE (async); used only with FRAMEBUF=1, else ignored
     output wire [15:0] lcd_db,
 
     output wire        init_done    // high once the init sequence has completed
@@ -58,6 +69,8 @@ module lcd_top #(
     wire [15:0] init_cmd, init_param;
 
     lcd_initializer #(
+        .MADCTL    (FRAMEBUF ? 8'h08 : 8'h28),   // BGR, with/without row-column exchange
+        .TE_EN     (FRAMEBUF != 0 && TE_EN != 0), // TE only drives the frame-buffer path
         .T_RST_LOW (T_RST_LOW), .T_RST_WAIT(T_RST_WAIT),
         .T_SLEEP   (T_SLEEP),   .T_DISPON  (T_DISPON)
     ) u_init (
@@ -66,26 +79,69 @@ module lcd_top #(
         .cmd(init_cmd), .param(init_param), .init_done(init_done)
     );
 
-    // ---- NBUF-deep row-FIFO 2x2 upscaler (PPU -> scaled pixel stream) ----
-    // Deep FIFO (not 2 line buffers) so the per-row rate mismatch is absorbed and drained in VBlank;
-    // NBUF=32 covers the measured peak backlog of 24 rows with margin. wr_level is the occupancy a
-    // future frame-drop policy would gate capture on (left open here).
+    // ---- 2x2 upscaler (PPU -> scaled pixel stream), selected by FRAMEBUF ----
     wire        wr_pvo, glue_rd_en;
     wire [15:0] wr_pixel;
+    wire [$clog2(NBUF):0] wr_level;     // row-FIFO occupancy (0 with the frame buffer); observation only
 
-    lcd_writer_fifo #(.NBUF(NBUF), .COLS(HRES >> 1)) u_writer (
-        .clk_W(clk_ppu), .clk_R(clk_lcd), .nrst(nrst), .nEN(1'b0),
-        .pixel_i(pixel_rgb565), .pixel_valid(ppu_valid), .ppu_en(ppu_ready),
-        .rd_en(glue_rd_en), .pixel_valid_o(wr_pvo), .pixel_o(wr_pixel),
-        .wr_level(/* unused */),
-        .frame_start(frame_start_cap), .frame_dropped(frame_dropped)
-    );
+    generate if (FRAMEBUF) begin : g_fb
+        // TE gate (clk_lcd). With TE mode 0 the panel scans its native lines from TE falling to the
+        // next TE rising edge (low_len cycles); a stream takes T_STREAM cycles (lcd_8080_writer:
+        // 6 clk per pixel incl. the 1-cycle RAM-read re-validation; 13.55 ms at 68 MHz) and is faster
+        // than the scan. A stream started while TE is high leads the
+        // scan for the whole refresh. One started d cycles after the falling edge stays behind the
+        // scan for the rest of that refresh if d >= low_len - T_STREAM, and then leads the next one.
+        // Starts in between would be overtaken mid-panel (a tear), so they wait. Allowing the late
+        // window, not only TE-high, keeps the start delay short enough that the PPU never needs the
+        // buffer still being streamed (no periodic frame drops as the two rates drift). Until one TE
+        // low period has been measured, or if the stream is not faster than the scan, only TE-high
+        // starts are allowed. With TE unwired the QSF pull-up holds it high: free-running streams.
+        localparam integer T_STREAM = HRES * VRES * 6;
+        reg  [1:0]  te_s = 2'b00;
+        reg         te_d = 1'b0;
+        reg  [23:0] since_fall = 24'd0;          // clk_lcd cycles since TE fell (saturating)
+        reg  [23:0] late_ok    = 24'hFFFFFF;     // earliest tear-free start after the falling edge
+        always @(posedge clk_lcd or negedge nrst) begin
+            if (!nrst) begin
+                te_s <= 2'b00; te_d <= 1'b0; since_fall <= 24'd0; late_ok <= 24'hFFFFFF;
+            end else begin
+                te_s <= {te_s[0], lcd_te};
+                te_d <= te_s[1];
+                if (te_s[1])                   since_fall <= 24'd0;
+                else if (since_fall != 24'hFFFFFF) since_fall <= since_fall + 24'd1;
+                if (te_s[1] && !te_d)            // rising edge: since_fall = this refresh's low time
+                    late_ok <= (since_fall > T_STREAM) ? since_fall - T_STREAM + TE_MARGIN
+                                                       : 24'hFFFFFF;
+            end
+        end
+        wire rd_go = (TE_EN == 0) || te_s[1] || (since_fall >= late_ok);
+
+        // Two whole source frames, streamed in native panel order when rd_go allows.
+        lcd_writer_dbuf #(.COLS(HRES >> 1), .ROWS(VRES >> 1)) u_writer (
+            .clk_W(clk_ppu), .clk_R(clk_lcd), .nrst(nrst), .nEN(1'b0),
+            .pixel_i(pixel_rgb565), .pixel_valid(ppu_valid), .ppu_en(ppu_ready),
+            .rd_go(rd_go), .rd_en(glue_rd_en), .pixel_valid_o(wr_pvo), .pixel_o(wr_pixel),
+            .frame_start(frame_start_cap), .frame_dropped(frame_dropped)
+        );
+        assign wr_level = 0;
+    end else begin : g_fifo
+        // Deep FIFO (not 2 line buffers) so the per-row rate mismatch is absorbed and drained in
+        // VBlank; NBUF=32 covers the measured peak backlog of 24 rows with margin.
+        lcd_writer_fifo #(.NBUF(NBUF), .COLS(HRES >> 1)) u_writer (
+            .clk_W(clk_ppu), .clk_R(clk_lcd), .nrst(nrst), .nEN(1'b0),
+            .pixel_i(pixel_rgb565), .pixel_valid(ppu_valid), .ppu_en(ppu_ready),
+            .rd_en(glue_rd_en), .pixel_valid_o(wr_pvo), .pixel_o(wr_pixel),
+            .wr_level(wr_level),
+            .frame_start(frame_start_cap), .frame_dropped(frame_dropped)
+        );
+    end endgenerate
 
     // ---- per-frame window/RAMWR + pixel-burst writer (streams after init) ----
     wire        glue_csx, glue_dcx, glue_wrx;
     wire [15:0] glue_db;
 
-    lcd_8080_writer #(.HRES(HRES), .VRES(VRES)) u_glue (
+    // Panel window: landscape HRES x VRES (FIFO, MV=1) or native VRES x HRES (frame buffer, MV=0).
+    lcd_8080_writer #(.HRES(FRAMEBUF ? VRES : HRES), .VRES(FRAMEBUF ? HRES : VRES)) u_glue (
         .clk(clk_lcd), .nrst(nrst), .start(init_done),
         .pixel_o(wr_pixel), .pixel_valid_o(wr_pvo), .rd_en(glue_rd_en),
         .CSX(glue_csx), .DCX(glue_dcx), .WRX(glue_wrx), .DB(glue_db),

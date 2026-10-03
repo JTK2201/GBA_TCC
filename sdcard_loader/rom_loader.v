@@ -35,6 +35,9 @@
 //  RAM (see code/memory/cart_flash.v) so the emulated chip starts blank. Other
 //  ROMs keep the plain SRAM Cart RAM and skip the fill.
 //
+//  RTC: the Seiko RTC library tag "SIIRTC_V" raises `rtc_present`, which
+//  enables the Game Pak GPIO/RTC emulation (code/memory/cart_rtc.v).
+//
 //  Any failure stops with loader_error and a code, and never asserts
 //  loader_done -- releasing the CPU into stale SDRAM must not be possible.
 // =============================================================================
@@ -76,7 +79,8 @@ module rom_loader #(
     output wire [15:0] init_diag,      // {command index, last R1}; see sd_spi_ctrl
     output reg         save_flash1m,   // valid at loader_done
     output reg         save_flash512,
-    output wire        save_none
+    output wire        save_none,
+    output reg         rtc_present     // "SIIRTC_V" tag seen; valid at loader_done
 );
 
 // Error codes, surfaced on HEX/LEDR by the parent.
@@ -177,6 +181,7 @@ always @(posedge clk or negedge rst_n) begin
         save_flash1m  <= 1'b0;
         save_flash512 <= 1'b0;
         save_sram <= 1'b0;
+        rtc_present   <= 1'b0;
     end else begin
         rd_start <= 1'b0;
 
@@ -271,6 +276,7 @@ always @(posedge clk or negedge rst_n) begin
             save_flash1m <= 1'b0;
             save_flash512 <= 1'b0;
             save_sram <= 1'b0;
+            rtc_present <= 1'b0;
             lstate    <= L_ROM;
         end
 
@@ -292,6 +298,8 @@ always @(posedge clk or negedge rst_n) begin
                     if ({scan[39:0], out_byte} == "SRAM_V" ||
                         {scan[55:0], out_byte} == "SRAM_F_V")
                         save_sram <= 1'b1;
+                    if ({scan[55:0], out_byte} == "SIIRTC_V")
+                        rtc_present <= 1'b1;
                     if (!have_lo) begin
                         lo_byte <= out_byte;
                         have_lo <= 1'b1;

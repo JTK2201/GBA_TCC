@@ -34,10 +34,11 @@ PPU output_vblank ───────────────┘
 
 | File | In synth build? | Role |
 | --- | --- | --- |
-| `lcd_top.v` | **yes** | Subsystem top: instantiates the three below, RGB555→565 conversion, 8080-bus mux, derives `frame_start` from `ppu_vblank`. Instantiated in `gba_rev0.v` as `u_lcd`. |
-| `lcd_initializer.v` | **yes** | ILI9488 power-up FSM. Emits the fixed 70-write command/parameter stream (0x28 off … gamma/power … 0x36 MADCTL, 0x3A COLMOD, 0x11 sleep-out, 0x29 on) on 8-bit `cmd`/`param` buses with `CSX/DCX/WRX/nRST`. Asserts `init_done` at the end. |
-| `lcd_writer_fifo.v` | **yes** | Deep row-buffer ring FIFO (producer `clk_W`=17 MHz, consumer `clk_R`=68 MHz). Gray-code async pointers, **synchronous (M10K) read**, 2×2 upscale on the read side, and a whole-frame-drop policy. This is the synthesizable writer. |
+| `lcd_top.v` | **yes** | Subsystem top: instantiates the initializer, one 2×2 writer and the 8080 sequencer; RGB555→565 conversion, 8080-bus mux, derives `frame_start` from `ppu_vblank`. Parameter **`FRAMEBUF`** selects the writer: `0` = `lcd_writer_fifo` (landscape window 480×320, MADCTL `0x28`), `1` = `lcd_writer_dbuf` (native window 320×480, MADCTL `0x08`). With `FRAMEBUF=1` and parameter **`TE_EN`** = 1 (default) it also enables panel TE (initializer `TE_EN`) and gates stream starts on the `lcd_te` input (see *TE start gate*); `TE_EN=0` sends TE off (`0x34`) and streams start free-running (may tear). `TE_EN` is ignored with `FRAMEBUF=0`. Instantiated in `gba_rev0.v` as `u_lcd`; the top parameters **`LCD_FRAMEBUF`** and **`LCD_TE_EN`** (default 1/1) set `FRAMEBUF`/`TE_EN`. |
+| `lcd_initializer.v` | **yes** | ILI9488 power-up FSM. Emits the fixed 70-write command/parameter stream (0x28 off … gamma/power … 0x36 MADCTL, 0x3A COLMOD, 0x11 sleep-out, 0x29 on) on 8-bit `cmd`/`param` buses with `CSX/DCX/WRX/nRST`. Asserts `init_done` at the end. The MADCTL byte is the `MADCTL` parameter (default `0x28`). `TE_EN=1` sends `0x35 0x00` (TE on, V-blank only) instead of `0x34` (TE off), making 71 writes. |
+| `lcd_writer_fifo.v` | `FRAMEBUF=0` | Deep row-buffer ring FIFO (producer `clk_W`=17 MHz, consumer `clk_R`=68 MHz). Gray-code async pointers, **synchronous (M10K) read**, 2×2 upscale on the read side, and a whole-frame-drop policy. Landscape write order: tears diagonally on this panel, whose scan is portrait. |
 | `lcd_8080_writer.v` | **yes** | Per-frame sequencer: issues CASET(0x2A)/PASET(0x2B)/RAMWR(0x2C) then bursts `HRES*VRES` scaled pixels pulled from the FIFO, driving `CSX/DCX/WRX/DB`. |
+| `lcd_writer_dbuf.v` | `FRAMEBUF=1` (current) | Tear-free writer: **two whole 240×160 RGB565 frames** (152 M10K standalone) and a **transposing** 2×2 read that streams in the panel's native order (source column by column), so the write runs parallel to the panel scan. A new frame starts streaming only while `rd_go` is high; `lcd_top` drives it from the TE start gate. A source frame is dropped whole if the reader still holds its target buffer. If the image comes out mirrored on the board, mirror along a panel line with MADCTL `MX` (`0x48`). A mirror across lines needs the read order reversed in `lcd_writer_dbuf`, not `MY`; see *TE start gate*. |
 | `lcd_writer.v` | no (reference) | Original **2-line-buffer** writer (ready-bit ownership handshake + demand-pull). Superseded by `lcd_writer_fifo` because two line buffers cannot sustain the sparse PPU cadence. Kept for its testbench and as documentation of the handshake. |
 
 ### How the writer FIFO works
@@ -54,6 +55,23 @@ PPU output_vblank ───────────────┘
   its `frame_start`; otherwise the whole frame is skipped (`frame_dropped`), never a
   partial row. This keeps output row-aligned if the consumer ever falls behind. In the
   nominal case (NBUF ≥ peak) it never fires.
+
+### TE start gate (`FRAMEBUF=1`)
+TE comes from panel FPC pin 8 to **`GPIO_0[20]`** (PIN_AH19). The QSF enables a weak pull-up there, so an
+unwired TE reads high and the frame buffer simply free-runs. In TE mode 0 the panel scans its 480 native
+lines between TE falling and the next TE rising edge (`low`). A stream takes `T_STREAM` = 153,600 × 6
+clocks = 13.55 ms at 68 MHz, faster than the scan. So a stream is tear-free if it starts:
+- while TE is high: it leads the scan for the whole refresh; or
+- at least `low − T_STREAM` after TE falls: it stays behind the scan for the rest of that refresh, then
+  leads the next one.
+
+Starts in between would cross the scan mid-panel, so `lcd_top` holds them off. It measures `low` from
+every TE period and adds `TE_MARGIN` (default 0.5 ms). Starting only on TE-high would also be tear-free,
+but it delays starts enough that the PPU periodically needs the buffer still being streamed. In
+`lcd_top_fb_tb` that dropped 6 of 28 frames; the late window drops none. Until one TE period has been
+measured, or if the panel refreshes faster than one stream (~73 Hz), only TE-high starts are allowed.
+Keep MADCTL `MY` = 0: it reverses the written line order relative to the scan, which would make the
+write and the scan run in opposite directions.
 
 ## Integration in `gba_rev0.v`
 - Instantiated as `u_lcd`, tapping the previously-open PPU
@@ -76,14 +94,19 @@ PPU output_vblank ───────────────┘
 - Compiles, fits (36% ALMs, 33% M10K), and passes STA with **0 setup violations**.
 - Init wait counts in `lcd_initializer.v` are **placeholders** (≈1000 cycles), not the
   ILI9488's real 120 ms reset/sleep delays — size them before real hardware.
+- Board I/O (2026-09-26): the `.qsf` sets `SLEW_RATE 0` and `CURRENT_STRENGTH_NEW` 4 mA
+  (DB) / 8 mA (CSX/DCX/WRX/RESET) on GPIO_0[19:0]. With default fast, full-strength edges,
+  white-on-black frames sheared on the jumper harness: spurious WRX edges at the panel,
+  while the FPGA-side strobe count was exact. Keep these settings for this wiring.
 - 8080 output timing to the panel is constrained only provisionally; confirm DB-vs-WRX
   setup/hold by measurement on the board.
 
 ## Testbenches
 
 Sources: `../simulation/gba_rev0_tb/ppu_tbs/lcd_*_tb.v`.
-Runner (Icarus/iverilog): `../simulation/gba_rev0_tb/run_lcd_aux.sh` — builds and runs
-all six with `iverilog -g2012 -Wall`. Each prints a `PASS:`/`FAILED` line.
+Runner (Verilator): `../simulation/gba_rev0_tb/run_lcd_aux.sh` builds and runs all eight,
+each into its own `work/lcd_aux/obj_<tb>/`. Each prints a `PASS:`/`FAILED` line, and the
+runner fails unless all of them pass.
 
 ```bash
 # run the whole LCD regression
@@ -97,24 +120,31 @@ bash code/simulation/gba_rev0_tb/run_lcd_aux.sh
 | `lcd_fifo_drop_tb.v` | `lcd_writer_fifo` | Deterministic frame-drop: a non-drained boundary skips the whole frame (no partial rows, no scramble), then recovers. |
 | `lcd_8080_writer_tb.v` | `lcd_8080_writer` (+`lcd_writer`) | Small framing/passthrough/re-issue, then full 480×320: CASET/PASET byte-split (`00 00 01 DF` / `00 00 01 3F`), exactly 153 600 pixels/frame. |
 | `lcd_top_tb.v` | `lcd_top` (full stack) | Init stream on the muxed bus → `init_done` → glue framing → pixel data == RGB565 conversion of the 2×2-upscaled source; no spurious frame drop. |
+| `lcd_writer_dbuf_tb.v` | `lcd_writer_dbuf` | Real cadence, a unique pixel pattern per source frame. Free-running: all 12 frames streamed exactly in native transposed 2×2 order. TE faster than the GBA: 12 frames, 0 drops. TE at ~80% of the GBA rate: frames dropped, but every streamed frame complete and untorn, ids increasing, every start inside TE-high. |
+| `lcd_top_fb_tb.v` | `lcd_top` `FRAMEBUF=1` + TE model | Full-size frames, TE period chosen so the TE/GBA phase sweeps all values within ~15 frames. Checks the `0x35 0x00` init command, the content and order of every streamed frame, no drops or skips, and no tear. The tear check tracks the panel scan line against the line being written, independently of the RTL formula. Mutations: no gate gives 4 tears; TE-high-only gives 6 drops. |
 | `lcd_writer_tb.v` | `lcd_writer` (reference) | 2×2 upscale + ownership handshake of the old 2-buffer writer; dual-clock starvation demo. |
 
 Run one manually (example — the top stack):
 
 ```bash
 cd code/simulation/gba_rev0_tb
-iverilog -g2012 -Wall -s lcd_top_tb -o /tmp/t.vvp \
+verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style -Wno-TIMESCALEMOD \
+    --top-module lcd_top_tb -Mdir /tmp/lcd_top -o sim \
     ../../lcd/lcd_top.v ../../lcd/lcd_initializer.v \
     ../../lcd/lcd_writer_fifo.v ../../lcd/lcd_8080_writer.v \
-    ppu_tbs/lcd_top_tb.v && vvp /tmp/t.vvp
+    ppu_tbs/lcd_top_tb.v && /tmp/lcd_top/sim
 ```
 
 ### Panel-disconnected bring-up dashboard (top-level, `gba_rev0.v`)
 
 For a first hardware test with the LCD **disconnected**, the top mirrors adapter status to the
 on-board HEX/LEDs (observation only — no LCD RTL/clocking changed). Set `SW[8]=1` for the LCD HEX
-view: `HEX5:4` = init write count (settles to `46` = 70 writes), `HEX3:2` = last command byte (`29`
-after init, then `2A`/`2B`/`2C` while streaming), `HEX1:0` = frame counter.
+view, selected by `SW[7:6]` (sticky stream-integrity counters, cleared by KEY0; healthy values in
+parentheses):
+`00` = bad source frames · last frame's PPU pixel count (`00 9600` = 38400);
+`01` = bad scanlines (not 240 pixels) · last bad line number · its pixel count (`00 00 00`);
+`10` = bad panel frames · last frame's pixel-strobe count, low 16 bits (`00 5800` = 153600);
+`11` = FIFO frame drops · last command byte (`2A`/`2B`/`2C` while streaming) · RAMWR frame count.
 
 With `SW[8]=0` the HEX shows a CPU-debug word for hw-test ROM bring-up, selectable with `SW[7:6]`:
 `00` = PC/r15 (`region · offset[19:0]`), `01` = r0[23:0], `10` = CPSR (flags on HEX5:4, mode on HEX1:0),
@@ -124,8 +154,11 @@ heartbeat (68 MHz LCD clock alive), `LEDR[3]` = `init_done`, `LEDR[4]` = `lcd_rs
 keep their CPU-debug meaning. A slowed `clk_lcd` is deliberately **not** used (the init wait loops
 would take ~18 min to play out); the latched `46`/`29` values are the actual verification.
 
-The full integrated top (with `u_lcd`) is also verified functionally under Questa via
-the PPU hw-test ROMs (`run_hw_test.sh` — e.g. `greenswap`, `vram-mirror` pass) and by
+The full integrated top (with `u_lcd`) is also verified functionally through the PPU
+hw-test ROMs (`run_hw_test.sh`, e.g. `greenswap` and `vram-mirror`). The exact-top LCD bus
+scoreboard (`+CHECK_LCD_ROM +LCD_FRAMES=4`, `lcd_rom_monitor.sv`) compares the GPIO stream
+with the PPU output. It passes 614,400 pixels on mode2/3/4, about 9M cycles each because of
+the power-up waits (see `run_hw_regression.sh`). Synthesis is checked by
 `quartus_sh --flow compile gba_rev0` (fit + STA).
 
 ## Next steps

@@ -132,6 +132,8 @@ set_false_path -from [get_ports {SW[*]}]       -to [all_registers]
 set_false_path -from [get_ports {KEY[*]}]      -to [all_registers]
 # D-pad push-buttons (asynchronous; two-flop synchronizer dpad_meta_n in gba_rev0.v)
 set_false_path -from [get_ports {GPIO_1[32] GPIO_1[33] GPIO_1[34] GPIO_1[35]}] -to [all_registers]
+# LCD panel TE (GPIO_0[20]): asynchronous, 2-FF synchronized into clk_lcd in lcd_top.
+set_false_path -from [get_ports {GPIO_0[20]}] -to [all_registers]
 
 set hex_ports [get_ports {HEX0[*] HEX1[*] HEX2[*] HEX3[*] HEX4[*] HEX5[*]}]
 set_false_path -to $hex_ports
