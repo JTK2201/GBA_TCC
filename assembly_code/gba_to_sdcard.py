@@ -5,18 +5,26 @@ followed by the ROM, zero-padded to a whole sector:
 
     offset 0x000  "GBAR"                    magic
     offset 0x004  rom_length_bytes (LE32)
-    offset 0x008  save_lba (LE32)           phase 2; written now, ignored today
+    offset 0x008  save_lba (LE32)           first sector after the ROM: the save
+                                            region (see sdcard_save.py)
     offset 0x00C  rom_sum (LE32)            sum of the ROM halfwords; the loader
                                             refuses to boot on a mismatch (E7)
     offset 0x200  ROM image, contiguous
+
+The save region itself is left out of the image, so re-writing the same ROM
+keeps the save on the card. `--save game.sav` imports an emulator save
+instead: the image then also covers slot A (header seq 1 + the save) and an
+empty slot B header, so no older save on the card can override the import.
 
 This script only writes a file. It never touches a device: writing the card is
 left to an explicit, reviewed `dd` command, printed at the end.
 """
 
+import argparse
 import struct
-import sys
 from pathlib import Path
+
+import sdcard_save
 
 SECTOR = 512
 DESC_LBA = 2048                     # must match rom_loader DESC_LBA
@@ -43,11 +51,13 @@ def rom_sum(rom: bytes) -> int:
 
 
 def main() -> None:
-    if len(sys.argv) != 3:
-        raise SystemExit(
-            f"usage: {Path(sys.argv[0]).name} <input.gba> <output.img>")
+    ap = argparse.ArgumentParser(description="Build the raw microSD image for rom_loader.")
+    ap.add_argument("rom", type=Path, help="input .gba")
+    ap.add_argument("img", type=Path, help="output image (written to the card at LBA 2048)")
+    ap.add_argument("--save", type=Path, help="import this .sav into save slot A")
+    args = ap.parse_args()
 
-    rom_path, img_path = Path(sys.argv[1]), Path(sys.argv[2])
+    rom_path, img_path = args.rom, args.img
     rom = rom_path.read_bytes()
     if not rom:
         raise SystemExit("ROM is empty")
@@ -64,11 +74,35 @@ def main() -> None:
     descriptor[12:16] = struct.pack("<I", rom_sum(rom))
 
     image = bytes(descriptor) + rom + bytes(rom_sectors * SECTOR - len(rom))
+    type_code = sdcard_save.save_type(rom)
+    if args.save is not None:
+        if type_code is None:
+            raise SystemExit("--save: the ROM carries no supported save tag "
+                             "(FLASH1M_V, FLASH512_V/FLASH_V, SRAM_V/SRAM_F_V)")
+        name, size = sdcard_save.TYPES[type_code]
+        sav = args.save.read_bytes()
+        if len(sav) != size:
+            raise SystemExit(f"--save: {args.save} is {len(sav)} bytes; "
+                             f"a {name} save is {size}")
+        slot_a = sdcard_save.header(type_code, 1, sav, rom_sum(rom)) + sav
+        slot_a += bytes((sdcard_save.SLOT_STRIDE * SECTOR) - len(slot_a))
+        image += slot_a + bytes(SECTOR)            # slot A, empty slot B header
     img_path.write_bytes(image)
 
     print(f"{rom_path.name}: {len(rom)} bytes -> {img_path} "
-          f"({1 + rom_sectors} sectors, starting at LBA {DESC_LBA})")
+          f"({len(image) // SECTOR} sectors, starting at LBA {DESC_LBA})")
     print(f"estimated load time at 8.5 MHz: {len(rom) / LOAD_RATE:.1f} s")
+    if type_code is None:
+        print("save: none (no save tag in the ROM)")
+    else:
+        name = sdcard_save.TYPES[type_code][0]
+        print(f"save: {name}, region at LBA {save_lba}.."
+              f"{save_lba + sdcard_save.REGION_SECTORS - 1}"
+              + (f"; {args.save} imported into slot A" if args.save else
+                 " (not in this image: any save already on the card is kept)"))
+        count = save_lba - DESC_LBA + sdcard_save.REGION_SECTORS
+        print("to back the save up later (then sdcard_save.py extract):")
+        print(f"    sudo dd if=/dev/sdX of=dump.img bs={SECTOR} skip={DESC_LBA} count={count}")
     if not header_checksum_ok(rom):
         print("warning: GBA header checksum (0xBD) is wrong or missing; "
               "the retail BIOS will not boot this ROM")

@@ -1,8 +1,9 @@
 # microSD ROM loader (`code/sdcard_loader/`)
 
 Boot-time loader that reads a GBA ROM from a raw-sector microSD card over **SPI** and
-writes it into the SDRAM Game Pak aperture, then hands the bus to the CPU. Phase 1 is
-**ROM read only**; saves are a planned phase 2.
+writes it into the SDRAM Game Pak aperture, then hands the bus to the CPU. It also
+restores the game's save from the card, and `save_writer.v` commits it back to the card
+while the game runs (see [Saves on the card](#saves-on-the-card-2026-10-03)).
 
 Design decisions, in brief:
 - **External module, not the board socket.** The DE1-SoC microSD socket is wired to the
@@ -11,7 +12,7 @@ Design decisions, in brief:
   no CRC hardware (only CMD0/CMD8 need CRCs, and those are constants). Cost: SPI support is
   optional in the SD spec, so keep a second, older card for bring-up.
 - **Raw sectors, no filesystem.** A descriptor sector gives the ROM length; a fixed LBA
-  region will hold saves in phase 2 without any filesystem metadata to update.
+  region holds the saves without any filesystem metadata to update.
 - **No GPL code.** Written from the SD Physical Layer Simplified Specification.
   `code/docs/FPGA-SDcard-Reader/` and `code/docs/sdspi/` are GPLv3 reference material:
   gitignored, never to be copied into `code/`.
@@ -38,16 +39,16 @@ All original Verilog-2001 (`` `timescale 1ns/1ps ``). Dependency order is bottom
 | --- | --- |
 | `sd_spi_phy.v` | SPI mode-0 byte transceiver. One byte per `start` pulse, MSB first. Two-rate clock divider (`fast` selects init vs data). Never drives CS. |
 | `sd_spi_cmd.v` | One 6-byte command + response. Frames `{01,idx}`+arg+CRC, polls Ncr bytes for R1, reads 0 or 4 trailing bytes (R1 vs R3/R7), raises `timeout` if no R1. |
-| `sd_spi_ctrl.v` | Card init FSM (CMD0/8/55+41/58, captures CCS) **and** block reader (CMD17 single / CMD18+CMD12 multi). Owns the PHY, muxes it between the command layer and its own raw byte transfers. |
+| `sd_spi_ctrl.v` | Card init FSM (CMD0/8/55+41/58, captures CCS), block reader (CMD17 single / CMD18+CMD12 multi) **and** block writer (CMD24 / CMD25 + stop token, data response and busy poll). Owns the PHY, muxes it between the command layer and its own raw byte transfers. |
 | `rom_loader.v` | Top. Reads + validates the descriptor sector, latches the ROM length, assembles byte pairs into little-endian halfwords, drives the SDRAM host port, discards the final sector tail, pads an odd length, asserts `loader_done` — or stops with `loader_error` + a code. |
+| `save_writer.v` | Commits Cart RAM back to the card's save region (A/B slots, data then header) after a quiet period or on SW[1]; reads SDRAM in idle port slots, with a forced take when starved. |
 
 ### Layering note
 
-Card init and block reading are one FSM in `sd_spi_ctrl.v`, because splitting them would
-only add a handshake. **What
-phase 2's save-writer will reuse is `sd_spi_phy` + `sd_spi_cmd`** — those are deliberately
-standalone, so a CMD24/CMD25 write path can share the bus layer without duplicating card
-init.
+Card init, block reading and block writing (CMD24/CMD25) are one FSM in `sd_spi_ctrl.v`,
+because splitting them would only add handshakes around the shared PHY. `sd_spi_phy` and
+`sd_spi_cmd` stay standalone. After the load, `rom_loader` keeps the card initialized and
+lends its write port (`sw_*`, guarded to the save region) to `save_writer`.
 
 ### `rom_loader` interface
 
@@ -70,6 +71,12 @@ save_flash1m                        out   ROM carries "FLASH1M_V"; valid from lo
 save_flash512                       out   ROM carries "FLASH_V"/"FLASH512_V"
 save_none                           out   no supported save signature found
 rtc_present                         out   ROM carries "SIIRTC_V" (cartridge RTC); valid from loader_done
+save_en, save_warn                  out   save region usable / a save could not be restored
+save_lba, save_slot, save_seq       out   region start, slot and seq the next commit uses
+rom_sum_out                         out   descriptor rom_sum (bound into save headers)
+sw_start, sw_lba, sw_blocks         in    card write request from save_writer (guarded:
+sw_busy, sw_done, sw_error          out     refused outside the save region -> sw_error)
+sw_in_ready / sw_in_valid, sw_in_byte     write data, valid/ready handshake
 ```
 
 Key contract points:
@@ -106,8 +113,18 @@ LBA 2049..     ROM image, contiguous
 `rom_sum` is the 32-bit sum of the ROM halfwords as written to SDRAM. SPI mode never
 checks data CRCs, so the loader verifies this sum and refuses to boot on a mismatch (`E7`).
 
-The host tooling to write this (`gba_to_sdcard.py`, a sibling of `gba_to_mif.py`) is
-**not yet written** — see next steps. `save_lba` is reserved for phase 2 and ignored now.
+`save_lba` (written by `gba_to_sdcard.py` as the first sector after the ROM) starts the
+save region:
+
+```
+save_lba            slot A header   "GBSV" | type | size | seq | data_sum | rom_sum   (LE32 each)
+save_lba+1..+256    slot A data     raw .sav (SRAM 32 KiB / FLASH512 64 KiB / FLASH1M 128 KiB)
+save_lba+257        slot B header
+save_lba+258..+513  slot B data
+```
+
+type 1 SRAM, 2 FLASH512, 3 FLASH1M; `data_sum` is the 32-bit sum of the save's
+little-endian halfwords; `rom_sum` binds the save to this ROM.
 
 ---
 
@@ -229,15 +246,80 @@ enables the Game Pak GPIO/RTC emulation (`code/memory/cart_rtc.v`) at 0x080000C4
   flash tag storage themselves.
 - **Limits:** flash retains the existing simplified program/erase model. A byte
   last programmed exactly 255 erases of its sector ago can reappear after the
-  8-bit generation counter wraps. Saves are volatile and a loader reset clears
-  them; there is no SD save persistence yet. These changes are simulation-tested,
-  not a new board or timing validation.
+  8-bit generation counter wraps. Saves persist on the card (next section).
 
-- **Phase 2 (saves to the card):** the file on the card should be the raw 128 KiB flash
-  image. Tags must be translated both ways: restore = write `{gen, byte}`, with the
-  counters at 1; dump = read bytes through the tag check.
+## Saves on the card (2026-10-03)
+
+**Restore (boot, `rom_loader.v`).** Once the ROM checksum passes and the save type is
+known, the loader reads both slot headers. A header is valid when its magic, type, size
+and `rom_sum` all match. The loader streams the valid slot with the highest `seq` into Cart
+RAM: SRAM as byte pairs, flash as `{tag 1, byte}` per halfword. `cart_flash`'s counters
+reset to 1, so every byte reads back as programmed and erased bytes come back as `0xFF`.
+It then checks `data_sum`. On a mismatch it tries the other slot, then falls back to the
+blank fill. **A save problem never blocks the boot:** it raises `save_warn` (LEDR[9]), and
+a card read error also turns saves off for the session. Saves are only enabled when
+`save_lba` starts after the ROM image.
+
+**Commit (`save_writer.v`, while the game runs).** `cart_flash.save_change` toggles on
+every accepted SRAM write, flash program, and sector or chip erase. A commit starts after
+`SAVE_QUIET_CYCLES` (top parameter, default 17,000,000 ≈ 1 s) with no change, or on a
+rising edge of **SW[1]** (which commits even when nothing changed). The writer:
+1. reads Cart RAM one halfword at a time and translates flash through
+   `tag == gen[sector] ? data : 0xFF` (`cart_flash.gen_out`);
+2. writes the raw image with CMD25 into the data sectors of the slot *not* holding the
+   newest save;
+3. writes that slot's header with `seq + 1` with CMD24, **last**, so a cut mid-write
+   leaves the previous save as the newest valid one.
+
+A change during the data phase marks the snapshot torn: the header is not written, the
+save stays dirty, and the next quiet period retries. A card error, or a write the loader's
+guard refuses, stops further commits until KEY[0] (LEDR[9]). The game is unaffected.
+
+**SDRAM sharing.** The writer reads through the single host port, gated so that every
+existing path is unchanged while no commit runs (`sv_want`/`sv_claim`/`sv_own` are 0):
+- `sv_want` blocks new prefetch fills.
+- A read starts on an edge with no foreground request and no fill on the port. It owns
+  the port (`sv_own`) until `busy` falls. A foreground request arriving meanwhile waits on
+  `busy_fg`, as for a prefetch fill. A started beat is never withdrawn.
+- *Forced take:* code looping in Game Pak ROM without prefetch keeps a request on the
+  port every cycle; the first exact-top run starved the writer completely. After 64
+  starved edges, on an edge with no beat in flight, no DMA and no fill (`force_ok`), the
+  writer holds the port idle for one edge (`sv_claim`), then starts its beat.
+- The idle edge exists because the wrapper re-latches size/lane/sign at a beat start, and
+  doing that before the CPU sampled the access completing at that edge would reformat its
+  data. An access not yet accepted simply runs again.
+- The writer runs only during a commit: about 0.15 s (SRAM) to about 0.6 s (FLASH1M,
+  starved) on a 17 MHz CPU, slowing a busy game slightly meanwhile.
+
+**User contract.**
+- LEDR[7] = unsaved changes; LEDR[8] = writing to the card; LEDR[9] = save problem.
+  These replace the LCD activity blinks in the SD build.
+- **KEY[0] reloads the ROM and the last committed save.** Wait for LEDR[7] and LEDR[8]
+  to go off before pressing it or cutting power.
+
+**Host tools** (`code/assembly_code/`):
+- `gba_to_sdcard.py game.gba game.img` leaves the save region out of the image, so
+  re-writing the same ROM keeps the save already on the card.
+- `--save game.sav` imports an emulator save: slot A seq 1 plus an empty slot B header,
+  so no older save overrides the import.
+- `sdcard_save.py extract dump.img game.sav` pulls the newest valid save out of a
+  `dd skip=2048` dump; `gba_to_sdcard.py` prints the matching `dd` command.
+- The `.sav` format is the standard raw image (mGBA / NanoBoyAdvance).
 
 ## Testbenches
+
+Save tests: `tb_save_roundtrip.v` (in `run_sdcard_loader.sh`, 6 cases) runs `rom_loader` +
+`save_writer` + the card model against a mock port that is busy at random. It covers a
+blank boot, a commit to A, a torn snapshot and its retry into B, a reset restoring B,
+corrupt B falling back to A, nothing valid falling back to blank, and the guard (below /
+past the region). Per save type, CCS=0, saves disabled, a card rejecting writes, and a
+port never free (forced takes only). It was mutation-tested: no tag translation, a torn
+snapshot committed, no guard, restore tag 0, no sum check, no newest-slot pick, and no
+claim edge are each caught. Exact top: `save_persist_test.s` / `save_persist_sram_test.s`
+in `run_rom_selftests.sh` (`+SAVE_PERSIST`) write a pattern, wait for the commit, press
+KEY[0] and verify the restored save. `tb_sdcard_rom_load +CARD_DUMP=<file>` writes the
+card for `sdcard_save.py`; the extract → `--save` import round trip was checked once by
+hand (0 of 131,072 bytes differ, then phase 2 passes from the imported image).
 
 Live in `code/simulation/gba_rev0_tb/` (that tree is gitignored, per project convention).
 Every runner uses **Verilator** (`verilator --binary --timing`, via the shared
@@ -364,6 +446,6 @@ I/O constraints; exact-top boot test.
    Press KEY[0] to retry after inserting or reseating the card: the loader restarts.
 2. **Measure and re-derive the SDC I/O delays** on the real harness (they are marked
    PROVISIONAL), and confirm 8.5 MHz SCK is clean; fall back to `DIV_FAST = 1` if not.
-3. **Phase 2 (saves):** add a CMD24/CMD25 write path reusing `sd_spi_phy` + `sd_spi_cmd`,
-   into a fixed-LBA save region (`save_lba` is already in the descriptor); decide the commit
-   trigger and power-loss policy.
+3. **Saves:** implemented (see above) and working on the board (2026-10-05). Real cards'
+   write latency is far above the model's (tens of ms per CMD25 busy); the busy poll
+   allows about 2 s.

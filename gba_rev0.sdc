@@ -178,6 +178,12 @@ set pf_fill_src [get_registers {*sdram_controlleri|rd_data_r[*] *sdram_controlle
 set pf_buf_regs [get_registers {*pak_prefetch|buf_data*}]
 set_multicycle_path -setup -start 2 -from $pf_fill_src -to $pf_buf_regs
 set_multicycle_path -hold  -start 1 -from $pf_fill_src -to $pf_buf_regs
+# save_writer (SD build) captures its SDRAM read into its byte FIFO the same
+# way: on the first clock_n edge that sees its own beat's busy fall, keeping
+# the port until then, so the same one-SDRAM-clock argument holds.
+set sv_fifo_regs [get_registers {*save_writer|fifo*}]
+set_multicycle_path -setup -start 2 -from $pf_fill_src -to $sv_fifo_regs
+set_multicycle_path -hold  -start 1 -from $pf_fill_src -to $sv_fifo_regs
 
 #**************************************************************
 # Set Maximum Delay

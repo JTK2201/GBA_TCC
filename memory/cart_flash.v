@@ -37,6 +37,12 @@
 //  Reads: the 8-bit cartridge bus repeats the byte across the access width
 //  (halfword 0xBBBB, word 0xBBBBBBBB); byte and halfword loads are zero- or
 //  sign-extended, as the SDRAM wrapper returns them.
+//
+//  Save writer support (code/sdcard_loader/save_writer.v): `gen_out` reads
+//  the generation counter of sector `gen_sel`, so a dump can translate
+//  {tag, data} back to raw flash bytes; `save_change` toggles on every
+//  accepted store that changes the save contents (an SRAM write, a flash
+//  program, a sector or chip erase -- erases touch no SDRAM).
 // =============================================================================
 
 module cart_flash #(
@@ -65,7 +71,12 @@ module cart_flash #(
     output wire [31:0] sd_wr_data,
     output wire        sd_rd,
     output wire        sd_wr,
-    input  wire [31:0] sd_rd_data
+    input  wire [31:0] sd_rd_data,
+
+    // Save writer side
+    input  wire [4:0]  gen_sel,
+    output wire [7:0]  gen_out,
+    output reg         save_change
 );
 
 localparam [1:0] C_IDLE = 2'd0, C_AA = 2'd1, C_55 = 2'd2;
@@ -87,6 +98,18 @@ wire [7:0]  d       = wr_lane[7:0];
 wire        active_bank = bank && !flash_512;
 wire [4:0]  sector = {active_bank, a[15:12]};
 wire [7:0]  gen_s  = gen[sector];
+
+assign gen_out = gen[gen_sel];
+
+// The erase step of the command state below (C_55 with erase armed).
+wire erase_cmd = (cmd == C_55) && erase_armed &&
+                 ((a == 16'h5555 && d == 8'h10) || d == 8'h30);
+wire content_change = cycle_done && wr && !save_none &&
+                      (flash_en ? (prog_armed || (!bank_armed && erase_cmd)) : 1'b1);
+
+always @(posedge clock or negedge nrst)
+    if (!nrst)               save_change <= 1'b0;
+    else if (content_change) save_change <= !save_change;
 
 function [7:0] next_gen;
     input [7:0] g;

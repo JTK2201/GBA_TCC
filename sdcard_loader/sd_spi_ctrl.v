@@ -1,6 +1,6 @@
 // =============================================================================
 //  sd_spi_ctrl.v
-//  SD card initialization and block reading over SPI.
+//  SD card initialization, block reading and block writing over SPI.
 //
 //  Initialization:
 //      >=74 dummy clocks with CS high -> CMD0 -> CMD8 -> CMD55+ACMD41 (polled)
@@ -14,12 +14,21 @@
 //  keep up. At 8.5 MHz SCLK a byte arrives every 16 clocks against a ~6 clock
 //  SDRAM halfword write, so the margin is ample.
 //
+//  Writing (saves): one block uses CMD24 (token 0xFE), several use CMD25
+//  (token 0xFC per block, stop-tran token 0xFD after the last). Each block is
+//  a gap byte, the token, 512 data bytes, two dummy CRC bytes, the card's data
+//  response (xxx0_0101 = accepted) and a busy poll until MISO reads 0xFF.
+//  Data bytes are pulled with a valid/ready handshake (`in_ready`/`in_valid`):
+//  SCLK is ours, so a slow producer only pauses the clock.
+//
+//  Any failure ends in S_ERROR (CS high) until reset, with rd_error or
+//  wr_error set. The caller decides whether that is fatal (ROM) or not (saves).
+//
 //  This module owns the PHY and muxes it between the command layer and its own
 //  raw byte transfers (dummy clocks, data payload, busy polling).
 //
-//  Note on structure: init and block read are one sequential FSM because
-//  splitting them would only add a handshake. What phase 2's writer needs to reuse is the
-//  PHY and the command layer, and those remain separate modules.
+//  Note on structure: init, block read and block write are one sequential FSM
+//  because splitting them would only add handshakes around the shared PHY.
 // =============================================================================
 
 `timescale 1ns / 1ps
@@ -60,7 +69,20 @@ module sd_spi_ctrl #(
 
     // Byte stream out
     output reg         out_valid,
-    output reg  [7:0]  out_byte
+    output reg  [7:0]  out_byte,
+
+    // Block write request (accepted in the idle state, like rd_start)
+    input  wire        wr_start,
+    input  wire [31:0] wr_lba,
+    input  wire [8:0]  wr_blocks,      // 1..256
+    output reg         wr_busy,
+    output reg         wr_done,        // 1-cycle pulse, all blocks programmed
+    output reg         wr_error,
+
+    // Byte stream in: a byte moves on a clock edge with in_ready && in_valid
+    output wire        in_ready,
+    input  wire        in_valid,
+    input  wire [7:0]  in_byte
 );
 
 // ---------------------------------------------------------------- PHY + CMD
@@ -101,18 +123,23 @@ sd_spi_cmd cmdl (
 );
 
 // ---------------------------------------------------------------- states
-localparam [4:0]
-    S_PWRUP   = 5'd0,  S_DUMMY   = 5'd1,  S_CSLOW  = 5'd2,
-    S_PRECMD  = 5'd3,  S_CMDGO   = 5'd4,  S_CMDWT  = 5'd5,
-    S_CMD0    = 5'd6,  S_CMD8    = 5'd7,
-    S_CMD55   = 5'd8,  S_ACMD41  = 5'd9,  S_CMD58  = 5'd10,
-    S_READY   = 5'd11,
-    S_RDCMD   = 5'd12, S_TOKEN   = 5'd13, S_DATA   = 5'd14,
-    S_CRC1    = 5'd15, S_CRC2    = 5'd16, S_BLKEND = 5'd17,
-    S_STOP    = 5'd18, S_BUSYWT  = 5'd19, S_RDEND  = 5'd20,
-    S_TOKGO   = 5'd21, S_ERROR  = 5'd22;
+localparam [5:0]
+    S_PWRUP   = 6'd0,  S_DUMMY   = 6'd1,  S_CSLOW  = 6'd2,
+    S_PRECMD  = 6'd3,  S_CMDGO   = 6'd4,  S_CMDWT  = 6'd5,
+    S_CMD0    = 6'd6,  S_CMD8    = 6'd7,
+    S_CMD55   = 6'd8,  S_ACMD41  = 6'd9,  S_CMD58  = 6'd10,
+    S_READY   = 6'd11,
+    S_RDCMD   = 6'd12, S_TOKEN   = 6'd13, S_DATA   = 6'd14,
+    S_CRC1    = 6'd15, S_CRC2    = 6'd16, S_BLKEND = 6'd17,
+    S_STOP    = 6'd18, S_BUSYWT  = 6'd19, S_RDEND  = 6'd20,
+    S_TOKGO   = 6'd21, S_ERROR   = 6'd22,
+    S_WRCMD   = 6'd23, S_WRGO    = 6'd24, S_WGAP   = 6'd25,
+    S_WTOK    = 6'd26, S_WDATA   = 6'd27, S_WCRC1  = 6'd28,
+    S_WCRC2   = 6'd29, S_WRESP   = 6'd30, S_WBUSY  = 6'd31,
+    S_WBLKEND = 6'd32, S_WSTOP   = 6'd33, S_WSTOP2 = 6'd34,
+    S_WREND   = 6'd35;
 
-reg [4:0]  state, ret;
+reg [5:0]  state, ret;
 // `cmd_timeout` is a one-cycle pulse, so it is gone by the time the state that
 // asked for the command runs. Latch it and let those states read `cmd_to`.
 reg        cmd_to;
@@ -125,6 +152,10 @@ reg [16:0] blkleft;
 reg [31:0] blkaddr;      // address of the block currently being read
 reg        multi;
 reg [15:0] pwrcnt;
+reg        wstop;        // the busy poll in S_WBUSY follows the stop token
+reg        widle;        // S_WDATA: the PHY is idle, waiting for a data byte
+
+assign in_ready = (state == S_WDATA) && widle;
 
 // `issue` loads a command and jumps through the pre-command gap byte. Eight
 // idle clocks before a command give the card time to finish internal work.
@@ -133,7 +164,7 @@ task issue;
     input [31:0] t_arg;
     input [7:0]  t_crc;
     input [2:0]  t_extra;
-    input [4:0]  t_ret;
+    input [5:0]  t_ret;
     begin
         pc_idx   <= t_idx;
         pc_arg   <= t_arg;
@@ -176,11 +207,17 @@ always @(posedge clk or negedge rst_n) begin
         pwrcnt         <= 16'd0;
         cmd_to         <= 1'b0;
         last_cmd_r1    <= 16'hFFFF;
+        wr_busy        <= 1'b0;
+        wr_done        <= 1'b0;
+        wr_error       <= 1'b0;
+        wstop          <= 1'b0;
+        widle          <= 1'b0;
     end else begin
         ctrl_phy_start <= 1'b0;
         cmd_start      <= 1'b0;
         out_valid      <= 1'b0;
         rd_done        <= 1'b0;
+        wr_done        <= 1'b0;
 
         case (state)
         // ------------------------------------------------------ init
@@ -294,6 +331,12 @@ always @(posedge clk or negedge rst_n) begin
             multi    <= (rd_blocks != 17'd1);
             blkaddr  <= ccs ? rd_lba : (rd_lba << 9);
             state    <= S_RDCMD;
+        end else if (wr_start) begin
+            wr_busy  <= 1'b1;
+            blkleft  <= {8'd0, wr_blocks};
+            multi    <= (wr_blocks != 9'd1);
+            blkaddr  <= ccs ? wr_lba : (wr_lba << 9);
+            state    <= S_WRCMD;
         end
 
         S_RDCMD: begin
@@ -304,8 +347,9 @@ always @(posedge clk or negedge rst_n) begin
 
         // Every path into the token poll goes through S_TOKGO, so exactly one
         // byte transfer is launched per poll and S_TOKEN is purely reactive.
+        // A non-zero R1 (e.g. 0x20 address error) means no data will follow.
         S_TOKGO: begin
-            if (cmd_to) begin
+            if (cmd_to || cmd_r1 != 8'h00) begin
                 rd_error <= 1'b1;
                 state    <= S_ERROR;
             end else begin
@@ -394,8 +438,143 @@ always @(posedge clk or negedge rst_n) begin
             state   <= S_READY;
         end
 
+        // ------------------------------------------------------ write
+        S_WRCMD: begin
+            tokencnt <= 24'd0;
+            wstop    <= 1'b0;
+            if (multi) issue(6'd25, blkaddr, 8'h01, 3'd0, S_WRGO);
+            else       issue(6'd24, blkaddr, 8'h01, 3'd0, S_WRGO);
+        end
+
+        // The card needs at least one byte time (Nwr) before the data token.
+        S_WRGO: begin
+            if (cmd_to || cmd_r1 != 8'h00) begin
+                wr_error <= 1'b1;
+                state    <= S_ERROR;
+            end else begin
+                ctrl_phy_tx    <= 8'hFF;
+                ctrl_phy_start <= 1'b1;
+                state          <= S_WGAP;
+            end
+        end
+
+        S_WGAP: if (phy_done) begin
+            ctrl_phy_tx    <= multi ? 8'hFC : 8'hFE;
+            ctrl_phy_start <= 1'b1;
+            state          <= S_WTOK;
+        end
+
+        S_WTOK: if (phy_done) begin
+            datacnt <= 9'd0;
+            widle   <= 1'b1;
+            state   <= S_WDATA;
+        end
+
+        // One byte per in_ready && in_valid; the PHY idles while none is offered.
+        S_WDATA: begin
+            if (widle) begin
+                if (in_valid) begin
+                    ctrl_phy_tx    <= in_byte;
+                    ctrl_phy_start <= 1'b1;
+                    widle          <= 1'b0;
+                end
+            end else if (phy_done) begin
+                if (datacnt == 9'd511) begin
+                    ctrl_phy_tx    <= 8'hFF;     // CRC16, ignored in SPI mode
+                    ctrl_phy_start <= 1'b1;
+                    state          <= S_WCRC1;
+                end else begin
+                    datacnt <= datacnt + 9'd1;
+                    widle   <= 1'b1;
+                end
+            end
+        end
+
+        S_WCRC1: if (phy_done) begin
+            ctrl_phy_tx    <= 8'hFF;
+            ctrl_phy_start <= 1'b1;
+            state          <= S_WCRC2;
+        end
+        S_WCRC2: if (phy_done) begin
+            tokencnt       <= 24'd0;
+            ctrl_phy_tx    <= 8'hFF;
+            ctrl_phy_start <= 1'b1;
+            state          <= S_WRESP;
+        end
+
+        // Data response xxx0_0101 = accepted; 0x0B CRC error, 0x0D write error.
+        // It follows the CRC directly; a few 0xFF bytes are tolerated.
+        S_WRESP: if (phy_done) begin
+            if (phy_rx == 8'hFF && tokencnt != 24'd8) begin
+                tokencnt       <= tokencnt + 24'd1;
+                ctrl_phy_tx    <= 8'hFF;
+                ctrl_phy_start <= 1'b1;
+            end else if (phy_rx[4:0] == 5'b00101) begin
+                tokencnt       <= 24'd0;
+                ctrl_phy_tx    <= 8'hFF;
+                ctrl_phy_start <= 1'b1;
+                state          <= S_WBUSY;
+            end else begin
+                wr_error <= 1'b1;
+                state    <= S_ERROR;
+            end
+        end
+
+        // The card holds MISO low while it programs.
+        S_WBUSY: if (phy_done) begin
+            if (phy_rx == 8'hFF) begin
+                state <= wstop ? S_WREND : S_WBLKEND;
+            end else if (tokencnt == TOKEN_TIMEOUT) begin
+                wr_error <= 1'b1;
+                state    <= S_ERROR;
+            end else begin
+                tokencnt       <= tokencnt + 24'd1;
+                ctrl_phy_tx    <= 8'hFF;
+                ctrl_phy_start <= 1'b1;
+            end
+        end
+
+        S_WBLKEND: begin
+            ctrl_phy_start <= 1'b1;
+            if (blkleft == 17'd1) begin
+                if (multi) begin
+                    ctrl_phy_tx <= 8'hFD;        // stop tran token
+                    state       <= S_WSTOP;
+                end else begin
+                    ctrl_phy_start <= 1'b0;
+                    state          <= S_WREND;
+                end
+            end else begin
+                blkleft     <= blkleft - 17'd1;
+                ctrl_phy_tx <= 8'hFF;
+                state       <= S_WGAP;
+            end
+        end
+
+        // One byte (Nbr) after the stop token comes before the busy signal,
+        // so it is clocked and ignored before the poll starts.
+        S_WSTOP: if (phy_done) begin
+            ctrl_phy_tx    <= 8'hFF;
+            ctrl_phy_start <= 1'b1;
+            state          <= S_WSTOP2;
+        end
+        S_WSTOP2: if (phy_done) begin
+            tokencnt       <= 24'd0;
+            wstop          <= 1'b1;
+            ctrl_phy_tx    <= 8'hFF;
+            ctrl_phy_start <= 1'b1;
+            state          <= S_WBUSY;
+        end
+
+        S_WREND: begin
+            wr_busy <= 1'b0;
+            wr_done <= 1'b1;
+            state   <= S_READY;
+        end
+
         S_ERROR: begin
             rd_busy <= 1'b0;
+            wr_busy <= 1'b0;
             cs_n    <= 1'b1;
         end
 

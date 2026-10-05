@@ -9,7 +9,7 @@
 //      DE1-SoC KEY[1:3] -> synchronized GBA KEYINPUT A/B/Start bits
 //      GPIO_1[35:32] -> debounced GBA KEYINPUT Up/Left/Right/Down bits
 //
-//  The CPU, DMA engines, and PPU use the 17 MHz PLL `clock_cpu` output. Local
+//  The CPU, DMA engines, and PPU use the 16.78 MHz PLL `clock_cpu` output. Local
 //  memories, the IO register file, and the SDRAM host wrapper use the dedicated
 //  inverse output, `clock_cpu_n`, for the synchronous-read timing convention.
 //  PPU-RAM ready is sampled for DMA so an inverse-edge collision wait remains
@@ -148,6 +148,9 @@ parameter FORCE_FLASH1M = 1'b0;
 // when the loaded ROM carries the "SIIRTC_V" tag (Pokemon R/S/E). FORCE_RTC
 // enables it regardless, for builds without the loader.
 parameter FORCE_RTC = 1'b0;
+// SD build: saves are committed to the card's save region (save_writer) once
+// the game has not changed them for this many CPU cycles (~1 s), or on SW[1].
+parameter SAVE_QUIET_CYCLES = 32'd17_000_000;
 // LCD adapter (code/lcd/lcd_top.v). LCD_FRAMEBUF: 1 = double frame buffer
 // streamed in the panel's native scan order (~152 M10K, no diagonal tear);
 // 0 = row FIFO, landscape order. LCD_TE_EN (frame buffer only): 1 = panel TE
@@ -191,6 +194,16 @@ wire        loader_sdram_wr_en;
 wire        loader_flash512, loader_save_none;
 wire        loader_flash1m;        // ROM uses FLASH1M saves (valid once done)
 wire        loader_rtc;            // ROM uses the cartridge RTC (valid once done)
+// Save writer (SD build): its SDRAM reads share the host port in idle slots.
+// sv_want blocks new prefetch fills; sv_own marks a writer beat on the port;
+// sv_claim (one edge, a forced take when starved) holds the port idle first.
+// All are constant 0 without the loader, and 0 whenever no commit is running.
+wire        sv_want, sv_own, sv_claim;
+wire [27:0] sv_addr;
+wire [4:0]  sv_gen_sel;            // cart_flash generation-counter read port
+wire [7:0]  sv_gen;
+wire        save_change;           // cart_flash: toggles on each save change
+wire        save_dirty, save_writing, save_problem;
 
 // CPU-side reset: held until the whole ROM is in SDRAM. The SDRAM controller,
 // the LCD stack, the input synchronizers, and the debug monitors stay on the
@@ -505,14 +518,15 @@ end
 wire busy;
 wire [6:0] ready_mem;
 // SDRAM Game Pak prefetch (pak_prefetch, SDRAM build only). While a prefetch
-// fill beat owns the SDRAM port, only a foreground SDRAM request waits on it;
-// every other access ignores the port's `busy`.
+// fill beat (or a save-writer read, sv_own) owns the SDRAM port, only a
+// foreground SDRAM request waits on it; every other access ignores the port's
+// `busy`.
 wire        pf_serve, pf_ready, pf_fill_own, pf_fill_word;
 wire [27:0] pf_fill_addr;
 wire [31:0] pf_rdata;
 wire        sdram_fg_rd, sdram_fg_wr;
 wire [4:0]  pak_wait_left;   // WAITCNT model edges left on a Game Pak access
-wire        busy_fg = pf_fill_own ? (sdram_fg_rd || sdram_fg_wr) : busy;
+wire        busy_fg = (pf_fill_own || sv_own || sv_claim) ? (sdram_fg_rd || sdram_fg_wr) : busy;
 reg nWAIT = 0;
 reg cpu_halted = 0;
 reg halt_transition_wait = 0;
@@ -811,7 +825,10 @@ cart_flash cart_flash (
     .sd_wr_data  (cart_sd_wdata),
     .sd_rd       (cart_sd_rd),
     .sd_wr       (cart_sd_wr),
-    .sd_rd_data  (data_sdram)
+    .sd_rd_data  (data_sdram),
+    .gen_sel     (sv_gen_sel),
+    .gen_out     (sv_gen),
+    .save_change (save_change)
 );
 
 // The SD loader owns the single SDRAM host port while `loader_active` (the CPU
@@ -822,32 +839,34 @@ sdram_controller_top sdram_controller(
     .clock_sdram(clock_sdram),
     .nrst       (nrst),
     .MAS        (loader_active ? 2'b01 :                // loader: halfwords
+                 sv_own        ? 2'b01 :                // save writer: halfwords
                  pf_fill_own   ? (pf_fill_word ? 2'b10 : 2'b01) :
                  cart_access   ? cart_sd_MAS : MAS),
-    .sign_extend (loader_active || pf_fill_own ? 1'b0 : sign_extend),
+    .sign_extend (loader_active || pf_fill_own || sv_own ? 1'b0 : sign_extend),
     .sram_wait  (wscnt_reg[1:0]),
-    .dma_access (!loader_active && !pf_fill_own && (|dma_active)),
+    .dma_access (!loader_active && !pf_fill_own && !sv_own && (|dma_active)),
     // A Game Pak read whose SDRAM part is done while the WAITCNT model still
     // needs 2+ edges: no new beat can start for at least 8 SDRAM clocks (DMA,
     // which takes `ready` directly, 4 clocks sooner than the CPU), enough for
     // a refresh, so it no longer lands on a later access. Not with WAITCNT
     // prefetch on: there such a refresh closes the row that the zero-slack
     // prefetch fills need next (mGBA Timing 1284 vs 1299 with it allowed).
-    .refresh_ok (!loader_active && !pf_fill_own && sdram_fg_rd && rden_pakrom &&
+    .refresh_ok (!loader_active && !pf_fill_own && !sv_own && !sv_claim && sdram_fg_rd && rden_pakrom &&
                  !busy && (pak_wait_left >= 5'd2) && !wscnt_reg[14]),
 
     // A loaded Game Pak ROM is read-only: a CPU/DMA store there becomes a
     // read of the same location, keeping the handshake while leaving the image
     // intact. Builds without a loaded image (no SD loader) keep the aperture
     // writable so test programs can preload it.
-    // A prefetch fill beat, once started, keeps the port until it completes
-    // (the foreground request waits on busy_fg); a served prefetch hit never
-    // reaches SDRAM.
-    .rd_en      (!loader_active && (pf_fill_own || sdram_fg_rd)),
+    // A prefetch fill or save-writer beat, once started, keeps the port until
+    // it completes (the foreground request waits on busy_fg); a served
+    // prefetch hit never reaches SDRAM.
+    .rd_en      (!loader_active && !sv_claim && (pf_fill_own || sv_own || sdram_fg_rd)),
     .wr_en      (loader_active ? loader_sdram_wr_en :
-                 (!pf_fill_own && sdram_fg_wr)),
+                 (!pf_fill_own && !sv_own && !sv_claim && sdram_fg_wr)),
 	
     .addr       (loader_active ? loader_sdram_addr  :
+                 sv_own        ? sv_addr            :
                  pf_fill_own   ? pf_fill_addr       :
                  cart_access   ? cart_sd_addr       : addr_bus[27:0]),
     .wr_data    (loader_active ? loader_sdram_wdata :
@@ -984,7 +1003,7 @@ generate
             .serve          (pf_serve),
             .ready          (pf_ready),
             .rdata          (pf_rdata),
-            .fill_allow     (!loader_active && !cpu_exec_ewram),
+            .fill_allow     (!loader_active && !cpu_exec_ewram && !sv_want),
             .port_free      (!sdram_fg_rd && !sdram_fg_wr),
             .fill_own       (pf_fill_own),
             .fill_addr      (pf_fill_addr),
@@ -1371,10 +1390,27 @@ assign GPIO_0[19]   = lcd_rst_n;
 // GPIO_0, whose jumper harness carries the LCD bus: crosstalk from it already
 // caused spurious LCD strobes, and a spurious SCK edge corrupts an SD command.
 // Runs on clock_n, the SDRAM wrapper's host clock, so it adds no clock
-// crossing. It stays on the raw board reset: KEY[0] reloads the ROM.
+// crossing. It stays on the raw board reset: KEY[0] reloads the ROM and the
+// last save committed to the card (an uncommitted change is lost: LEDR[7]).
+//
+// Saves (save_writer, code/sdcard_loader/): the loader restores the newest
+// valid slot of the card's save region into Cart RAM; the writer commits Cart
+// RAM back after a quiet period or on SW[1]. Its SDRAM reads start only on an
+// edge with no foreground request and no prefetch fill (sv_want has blocked
+// new fills since the previous edge), and keep the port until done. Starved
+// (code looping in ROM without prefetch), the writer forces a take: one edge
+// of idle port (sv_claim) on an edge with no beat in flight, no DMA and no
+// fill, so the completed access is sampled first; then its beat.
 generate
     if (SDCARD_LOADER_EN) begin : generate_sdcard_loader
         wire sd_cs_n, sd_sclk, sd_mosi;
+        wire        save_en, save_warn, save_slot;
+        wire [31:0] save_lba, save_seq, save_rom_sum;
+        wire        sw_start, sw_busy, sw_done, sw_error, sw_in_ready, sw_in_valid;
+        wire [31:0] sw_lba;
+        wire [8:0]  sw_blocks;
+        wire [7:0]  sw_in_byte;
+        wire        save_error;
 
         rom_loader sdcard_loader (
             .clk           (clock_n),
@@ -1397,8 +1433,62 @@ generate
             .save_flash1m  (loader_flash1m),
             .save_flash512 (loader_flash512),
             .save_none     (loader_save_none),
-            .rtc_present   (loader_rtc)
+            .rtc_present   (loader_rtc),
+            .save_en       (save_en),
+            .save_warn     (save_warn),
+            .save_lba      (save_lba),
+            .save_slot     (save_slot),
+            .save_seq      (save_seq),
+            .rom_sum_out   (save_rom_sum),
+            .sw_start      (sw_start),
+            .sw_lba        (sw_lba),
+            .sw_blocks     (sw_blocks),
+            .sw_busy       (sw_busy),
+            .sw_done       (sw_done),
+            .sw_error      (sw_error),
+            .sw_in_ready   (sw_in_ready),
+            .sw_in_valid   (sw_in_valid),
+            .sw_in_byte    (sw_in_byte)
         );
+
+        save_writer #(
+            .QUIET_CYCLES  (SAVE_QUIET_CYCLES)
+        ) save_writer (
+            .clk           (clock_n),
+            .rst_n         (nrst),
+            .enable        (loader_done && save_en),
+            .save_flash1m  (loader_flash1m),
+            .save_flash512 (loader_flash512),
+            .save_lba      (save_lba),
+            .start_slot    (save_slot),
+            .start_seq     (save_seq),
+            .rom_sum       (save_rom_sum),
+            .save_change   (save_change),
+            .commit_req    (SW[1]),
+            .sw_start      (sw_start),
+            .sw_lba        (sw_lba),
+            .sw_blocks     (sw_blocks),
+            .sw_done       (sw_done),
+            .sw_error      (sw_error),
+            .sw_in_ready   (sw_in_ready),
+            .sw_in_valid   (sw_in_valid),
+            .sw_in_byte    (sw_in_byte),
+            .mem_want      (sv_want),
+            .port_free     (!sdram_fg_rd && !sdram_fg_wr && !pf_fill_own),
+            .force_ok      (!busy && !(|dma_active) && !pf_fill_own),
+            .mem_claim     (sv_claim),
+            .mem_own       (sv_own),
+            .mem_addr      (sv_addr),
+            .mem_busy      (busy),
+            .mem_data      (data_sdram[15:0]),
+            .gen_sel       (sv_gen_sel),
+            .gen_in        (sv_gen),
+            .dirty         (save_dirty),
+            .writing       (save_writing),
+            .error         (save_error),
+            .commits       ()
+        );
+        assign save_problem = save_error || save_warn;
 
         assign GPIO_1[0] = sd_cs_n;
         assign GPIO_1[1] = sd_sclk;
@@ -1418,6 +1508,14 @@ generate
         assign loader_sdram_addr  = 28'd0;
         assign loader_sdram_wdata = 32'd0;
         assign loader_sdram_wr_en = 1'b0;
+        assign sv_want            = 1'b0;
+        assign sv_own             = 1'b0;
+        assign sv_claim           = 1'b0;
+        assign sv_addr            = 28'd0;
+        assign sv_gen_sel         = 5'd0;
+        assign save_dirty         = 1'b0;
+        assign save_writing       = 1'b0;
+        assign save_problem       = 1'b0;
     end
 endgenerate
 
@@ -1773,8 +1871,14 @@ assign LEDR[3] = lcd_init_done;      // steady ON = init sequence completed
 assign LEDR[4] = lcd_rst_seen;       // sticky: OFF while KEY[0] held, ON once the ~1.5us panel-reset pulse fired
 assign LEDR[5] = lcd_frame_dropped;  // ON = FIFO overflow / frame drop
 assign LEDR[6] = lcd_ppu_ready;      // writer accepting pixels
-assign LEDR[7] = lcd_wr_act[23];     // ~1 Hz blink while 8080 writes flow (streaming active)
-assign LEDR[8] = lcd_frame_cnt[5];   // frame-rate blink (toggles every ~32 frames)
-assign LEDR[9] = lcd_dbg_div[25];    // ~1 Hz heartbeat = 68 MHz LCD clock is alive
+// SD build: LEDR[9:7] show the card saves instead of LCD activity.
+//   LEDR[7] unsaved changes (wait for it to go off before KEY[0] / power off)
+//   LEDR[8] writing the save to the card
+//   LEDR[9] save problem: a save on the card could not be restored (started
+//           blank or from the older slot), or a card write failed (no more
+//           commits until KEY[0])
+assign LEDR[7] = SDCARD_LOADER_EN ? save_dirty   : lcd_wr_act[23];     // else ~1 Hz blink while 8080 writes flow
+assign LEDR[8] = SDCARD_LOADER_EN ? save_writing : lcd_frame_cnt[5];   // else frame-rate blink (every ~32 frames)
+assign LEDR[9] = SDCARD_LOADER_EN ? save_problem : lcd_dbg_div[25];    // else ~1 Hz heartbeat = 68 MHz LCD clock alive
 
 endmodule
