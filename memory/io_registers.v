@@ -25,7 +25,8 @@
 //          Hardware pulses on `irq_request_i` set bits; CPU writes with bit=1
 //          clear them. Hardware-set takes priority on a same-cycle collision.
 //
-//    4.  FIFO_A / FIFO_B (Direct Sound):
+//    4.  Sound 0x060-0x0A7: owned by gba_apu, which snoops writes; reads of
+//        0x060-0x09F come from `sound_rdata_i` (masked here). FIFO_A / FIFO_B:
 //          Write-only, no storage — drive `fifo_*_we_o` + `fifo_*_data_o`
 //          strobes for the sound DMA path to consume.
 //
@@ -74,7 +75,8 @@ module io_registers (
     input  wire        vcount_match_i,     // DISPSTAT bit 2 (Z)
     input  wire [15:0] keypad_i,           // REG_KEY (active low)
     input  wire [13:0] irq_request_i,      // pulses set the IF bits
-    input  wire [3:0]  sound_status_i,     // SOUNDCNT_X bits 0-3
+    input  wire [3:0]  sound_status_i,     // SOUNDCNT_X bits 0-3 (unused: see sound_rdata_i)
+    input  wire [31:0] sound_rdata_i,      // gba_apu read word for the latched read address
     input  wire [15:0] serial_data0_i,     // SCD0 (received)
     input  wire [15:0] serial_data1_i,     // SCD1
     input  wire [15:0] serial_data2_i,     // SCD2
@@ -452,6 +454,7 @@ module io_registers (
                             (idx == HW_IME)       ||
                             ((idx >= HW_TM0D) && (idx <= HW_TM3CNT)) ||
                             (idx == HW_PAUSE)     ||
+                            ((idx >= HW_SOUND1CNT_L) && (idx <= HW_WAVE_RAM3_H)) ||
                             (idx == HW_FIFO_A_L)  || (idx == HW_FIFO_A_H) ||
                             (idx == HW_FIFO_B_L)  || (idx == HW_FIFO_B_H);
         end
@@ -745,10 +748,16 @@ module io_registers (
         tm0_count_i, tm0_control_i, tm1_count_i, tm1_control_i,
         tm2_count_i, tm2_control_i, tm3_count_i, tm3_control_i, postflg_r
     );
+    // 0x060-0x09F belong to gba_apu, which latches its read word on the same
+    // rden edge; the read masks below still apply.
+    wire sound_lo_q = (hw_idx_lo_q >= HW_SOUND1CNT_L) && (hw_idx_lo_q <= HW_WAVE_RAM3_H);
+    wire sound_hi_q = (hw_idx_hi_q >= HW_SOUND1CNT_L) && (hw_idx_hi_q <= HW_WAVE_RAM3_H);
     wire [17:0] class_lo = read_class(hw_idx_lo_q, regs[HW_SCCNT_L], regs[HW_R]);
     wire [17:0] class_hi = read_class(hw_idx_hi_q, regs[HW_SCCNT_L], regs[HW_R]);
-    wire [15:0] rd_lo_q = class_lo[17] ? open_bus_q[15:0]  : (rd_lo_base & class_lo[15:0]);
-    wire [15:0] rd_hi_q = class_hi[17] ? open_bus_q[31:16] : (rd_hi_base & class_hi[15:0]);
+    wire [15:0] rd_lo_val = sound_lo_q ? sound_rdata_i[15:0]  : rd_lo_base;
+    wire [15:0] rd_hi_val = sound_hi_q ? sound_rdata_i[31:16] : rd_hi_base;
+    wire [15:0] rd_lo_q = class_lo[17] ? open_bus_q[15:0]  : (rd_lo_val & class_lo[15:0]);
+    wire [15:0] rd_hi_q = class_hi[17] ? open_bus_q[31:16] : (rd_hi_val & class_hi[15:0]);
     wire [31:0] normal_rd_word = {rd_hi_q, rd_lo_q};
     wire [31:0] rd_word = (addr_q[15:2] == 14'h0200)
                           ? internal_mem_control

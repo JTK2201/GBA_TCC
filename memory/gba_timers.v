@@ -9,7 +9,9 @@
 //  value for the start transition, as documented by GBATEK.
 //
 //  Channels implement 1/64/256/1024 prescalers, TM1-TM3 count-up chaining,
-//  reload-on-overflow, and per-channel IRQ pulses. Bus writes commit one
+//  reload-on-overflow, and per-channel IRQ pulses. `overflow_o` carries the
+//  TM0/TM1 overflows to the sound FIFOs on the same edge as `irq_o`, without
+//  the IRQ-enable mask. Bus writes commit one
 //  inverse-clock edge after acceptance. Start loads first and begins counting
 //  after one further edge; stop includes the final tick at its commit edge.
 // =============================================================================
@@ -32,7 +34,8 @@ module gba_timers (
     output wire [15:0] tm2_control_o,
     output wire [15:0] tm3_count_o,
     output wire [15:0] tm3_control_o,
-    output reg  [3:0]  irq_o
+    output reg  [3:0]  irq_o,
+    output reg  [1:0]  overflow_o          // TM1/TM0 overflow pulses, not IRQ-gated (Direct Sound)
 );
 
     reg [15:0] reload_value [0:3];
@@ -154,6 +157,7 @@ module gba_timers (
             start_load_wait <= 4'b0000;
             start_overflow <= 4'b0000;
             irq_o <= 4'b0000;
+            overflow_o <= 2'b00;
             timer_write_q <= 1'b0;
             timer_index_q <= 2'b00;
             byteena_q <= 4'b0000;
@@ -170,6 +174,7 @@ module gba_timers (
                                        tick_control[2][6],
                                        tick_control[1][6],
                                        tick_control[0][6]};
+            overflow_o <= timer_overflow[1:0];
             // Timer register writes take effect one inverse-clock edge after
             // the bus accepts them. A combined reload/control word therefore
             // presents the new reload to the start transition on one edge.

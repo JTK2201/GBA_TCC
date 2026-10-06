@@ -12,9 +12,8 @@ create_clock -period 20.000ns [get_ports CLOCK4_50]
 create_clock -period 20.000ns [get_ports CLOCK_50]
 
 #create_clock -period "100 MHz" -name clk_dram [get_ports DRAM_CLK]
-# AUDIO : 48kHz 384fs 32-bit data
-create_clock -period "18.432 MHz" -name clk_audxck [get_ports AUD_XCK]
-create_clock -period "1.536 MHz" -name clk_audbck [get_ports AUD_BCLK]
+# AUDIO: AUD_XCK (codec MCLK) is clock_cpu forwarded to the pin (see the
+# generated clock below); AUD_BCLK/AUD_DACLRCK are FPGA outputs (I2S master).
 # VGA : 640x480@60Hz
 #create_clock -period "25.18 MHz" -name clk_vga [get_ports VGA_CLK]
 # VGA : 800x600@60Hz
@@ -48,6 +47,11 @@ derive_pll_clocks
 create_generated_clock -name clk_dram \
       -source {pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk} \
       [get_ports DRAM_CLK]
+
+# WM8731 MCLK: clock_cpu (16.776 MHz) forwarded to AUD_XCK, 384fs -> 43.69 kHz.
+create_generated_clock -name clk_aud_xck \
+      -source {pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk} \
+      [get_ports AUD_XCK]
 
 #**************************************************************
 # Set Clock Latency
@@ -138,6 +142,12 @@ set_false_path -from [get_ports {GPIO_0[20]}] -to [all_registers]
 set hex_ports [get_ports {HEX0[*] HEX1[*] HEX2[*] HEX3[*] HEX4[*] HEX5[*]}]
 set_false_path -to $hex_ports
 set_false_path -to [get_ports {LEDR[*]}]
+# Codec I2S and I2C pins: BCLK, LRCK and DACDAT are registered on one clock
+# edge and DACDAT changes 3 MCLK (179 ns) before each BCLK rising edge
+# (tDST/tDHT 10 ns); I2C runs at ~100 kHz.
+set_false_path -to [get_ports {AUD_BCLK AUD_DACLRCK AUD_ADCLRCK AUD_DACDAT}]
+set_false_path -to [get_ports {FPGA_I2C_SCLK FPGA_I2C_SDAT}]
+set_false_path -from [get_ports {FPGA_I2C_SDAT}] -to [all_registers]
 #set_false_path -from [get_registers {dma:dma0|data_o[*]}]      -to [get_registers {arm7tdmi_top:arm7tdmi_top|*}]
 #set_false_path -from [get_registers {arm7tdmi_top:arm7tdmi_top|*}]      -to [get_registers {dma:dma0|data_o[*]}]
 
@@ -152,6 +162,8 @@ set_false_path -from [get_pins -compatibility_mode sdram_controller*] -to $mem_p
 # paths land here). NOTE: this removes the paths from the report; it does not speed up silicon -- the
 # justification is the request-hold handshake, inherited from the exception above.
 set_false_path -from [get_pins -compatibility_mode sdram_controller*] -to [get_pins -compatibility_mode gba_timers*]
+# gba_apu snoops the same IO write bus as gba_timers (same basis).
+set_false_path -from [get_pins -compatibility_mode sdram_controller*] -to [get_pins -compatibility_mode gba_apu*]
 
 #**************************************************************
 # Set Multicycle Path

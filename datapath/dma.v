@@ -31,11 +31,16 @@
 //  src_reg at a 128 KiB counter wrap, like gamepak_rom.v. A decrementing source
 //  therefore reads ROM data upwards but still leaves ROM on schedule.
 //  Known gap: a burst preempted mid-ROM resumes at the counter, not src_reg.
+//  FIFO_CAPABLE (DMA1/DMA2): with start timing 3 the channel is in sound-FIFO
+//  mode. Each `special` request (the FIFO's DMA request) moves 4 words,
+//  32-bit, to a fixed destination, ignoring CNT_L, the transfer-type bit and
+//  the destination control (GBATEK "Sound DMA").
 // =============================================================================
 
 module dma #(
     parameter [31:0] SRC_MASK = 32'h0FFFFFFF,
-    parameter [31:0] DST_MASK = 32'h07FFFFFF
+    parameter [31:0] DST_MASK = 32'h07FFFFFF,
+    parameter        FIFO_CAPABLE = 1'b0
 )(
     input wire          clock,
     input wire  [31:0]  dmasad_o, dmadad_o,
@@ -84,7 +89,10 @@ reg [1:0] ctrl_timing = 0;      // 0=Immediately, 1=VBlank, 2=HBlank, 3=Special
                                 // DMA0=Prohibited, DMA1/DMA2=Sound FIFO, DMA3=Video Capture
 reg       ctrl_irq = 0;         // 0=Disable, 1=Enable
 wire      dma_en = dmacnt_h_o[15];
-wire [31:0] unit_mask = dmacnt_h_o[10] ? 32'hFFFFFFFC : 32'hFFFFFFFE;
+wire      fifo_cfg = FIFO_CAPABLE && (dmacnt_h_o[13:12] == 2'b11);
+wire      fifo_mode = FIFO_CAPABLE && (ctrl_timing == 2'b11);
+wire      word_cfg = dmacnt_h_o[10] || fifo_cfg;
+wire [31:0] unit_mask = word_cfg ? 32'hFFFFFFFC : 32'hFFFFFFFE;
 wire [31:0] src_start = dmasad_o & SRC_MASK & unit_mask;
 wire [31:0] dst_start = dmadad_o & DST_MASK & unit_mask;
 reg  [31:0] src_reg = 0;
@@ -193,16 +201,16 @@ always @(posedge clock) begin
                 src_addr <= src_start;
                 src_reg  <= src_start;
                 dst_addr <= dst_start;
-                transf_count <= dmacnt_l_o[13:0];
-                ctrl_dst    <= dmacnt_h_o[6:5];
+                transf_count <= fifo_cfg ? 14'd4 : dmacnt_l_o[13:0];
+                ctrl_dst    <= fifo_cfg ? 2'b10 : dmacnt_h_o[6:5];
                 ctrl_src    <= dmacnt_h_o[8:7];
                 ctrl_repeat <= dmacnt_h_o[9];
-                ctrl_type   <= dmacnt_h_o[10];
+                ctrl_type   <= word_cfg;
                 ctrl_gpak_drq <= dmacnt_h_o[11];
                 ctrl_timing <= dmacnt_h_o[13:12];
                 ctrl_irq    <= dmacnt_h_o[14];
                 seq <= 0;
-                MAS <= dmacnt_h_o[10] ? 2'b10 : 2'b01;
+                MAS <= word_cfg ? 2'b10 : 2'b01;
                 source_seq <= 0;
                 destination_seq <= 0;
                 startup_waiting <= (dmacnt_h_o[13:12] == 2'b00) &&
@@ -269,7 +277,7 @@ always @(posedge clock) begin
                 nIRQ   <= !ctrl_irq;
                 src_addr <= src_reg;   // a repeat burst re-latches the register
                 if (ctrl_repeat && (ctrl_timing != 2'b00)) begin
-                    transf_count <= dmacnt_l_o[13:0];
+                    transf_count <= fifo_mode ? 14'd4 : dmacnt_l_o[13:0];
                     if (ctrl_dst == 2'b11)
                         dst_addr <= dst_start;
                 end

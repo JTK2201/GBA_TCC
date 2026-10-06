@@ -8,6 +8,8 @@
 //      IO register controls -> PPU -> VRAM/OAM/palette fetch ports
 //      DE1-SoC KEY[1:3] -> synchronized GBA KEYINPUT A/B/Start bits
 //      GPIO_1[35:32] -> debounced GBA KEYINPUT Up/Left/Right/Down bits
+//      timers + DMA1/DMA2 sound FIFO mode -> gba_apu -> audio_codec -> WM8731
+//          line out (AUD_XCK = clock_cpu as the codec MCLK, I2S, I2C config)
 //
 //  The CPU, DMA engines, and PPU use the 16.78 MHz PLL `clock_cpu` output. Local
 //  memories, the IO register file, and the SDRAM host wrapper use the dedicated
@@ -491,6 +493,10 @@ wire [15:0] tm1_count, tm1_control;
 wire [15:0] tm2_count, tm2_control;
 wire [15:0] tm3_count, tm3_control;
 wire [3:0]  timer_irq;
+wire [1:0]  timer_overflow;      // TM1/TM0 overflow pulses for the sound FIFOs
+wire [31:0] sound_rdata;
+wire        sound_dma_req_a, sound_dma_req_b;
+wire [15:0] sound_l, sound_r;
 wire        halt_request;
 wire        postflg;
 wire [13:0] irq_request = {2'b00, ~nirq_dma3, ~nirq_dma2,
@@ -1135,8 +1141,62 @@ gba_timers gba_timers (
     .tm2_control_o (tm2_control),
     .tm3_count_o   (tm3_count),
     .tm3_control_o (tm3_control),
-    .irq_o         (timer_irq)
+    .irq_o         (timer_irq),
+    .overflow_o    (timer_overflow)
 );
+
+// Sound controller: owns 0x04000060-0x040000A7 (io_registers reads it back
+// through sound_rdata). Same write qualifier as gba_timers.
+gba_apu gba_apu (
+    .clk            (clock_n),
+    .reset_n        (sys_nrst),
+    .addr           (addr_bus[9:0]),
+    .wdata          (data_bus),
+    .we             (we_ioram && (addr_bus[15:10] == 6'd0)),
+    .rden           (rden_ioram),
+    .size           (MAS),
+    .timer_overflow (timer_overflow),
+    .rdata_q        (sound_rdata),
+    .dma_req_a      (sound_dma_req_a),
+    .dma_req_b      (sound_dma_req_b),
+    .sample_l       (sound_l),
+    .sample_r       (sound_r)
+);
+
+// WM8731 line out: clock_cpu is the codec MCLK (384fs -> 43.69 kHz); the
+// codec driver is the I2S master on the same (inverse) clock and configures
+// the codec over I2C after reset. SW[2] shows its status on LEDR[0].
+wire audio_config_done, audio_nack;
+// Headphone volume from SW[4:3]: 00 = -60 dB, 01 = -47 dB, 10 = -33 dB, 11 = -20 dB.
+reg [1:0] audio_vol_sw_meta = 2'b00, audio_vol_sw = 2'b00;
+always @(posedge clock_n) begin
+    audio_vol_sw_meta <= SW[4:3];
+    audio_vol_sw      <= audio_vol_sw_meta;
+end
+wire [6:0] audio_hp_volume = (audio_vol_sw == 2'd3) ? 7'h65 :   // 0x79 = 0 dB, 1 dB steps
+                             (audio_vol_sw == 2'd2) ? 7'h58 :
+                             (audio_vol_sw == 2'd1) ? 7'h4A : 7'h3D;
+wire i2c_sda_out;
+wire aud_lrck;
+audio_codec audio_codec (
+    .clk         (clock_n),
+    .reset_n     (sys_nrst),
+    .sample_l    (sound_l),
+    .sample_r    (sound_r),
+    .hp_volume   (audio_hp_volume),
+    .aud_bclk    (AUD_BCLK),
+    .aud_lrck    (aud_lrck),
+    .aud_dacdat  (AUD_DACDAT),
+    .i2c_scl     (FPGA_I2C_SCLK),
+    .i2c_sda_out (i2c_sda_out),
+    .i2c_sda_in  (FPGA_I2C_SDAT),
+    .config_done (audio_config_done),
+    .nack        (audio_nack)
+);
+assign AUD_XCK       = clock_cpu;
+assign AUD_DACLRCK   = aud_lrck;
+assign AUD_ADCLRCK   = aud_lrck;     // ADC unused (powered down); keep the pin driven
+assign FPGA_I2C_SDAT = i2c_sda_out ? 1'bz : 1'b0;
 
 io_registers io_registers (
     .clk	(clock_n),
@@ -1160,7 +1220,8 @@ io_registers io_registers (
     .vcount_match_i  (ppu_vcount_match_q),
     .keypad_i	(keypad_input), // REG_KEY (active low): A, B, and Start
     .irq_request_i (irq_request),
-    .sound_status_i (4'd0),    // SOUNDCNT_X bits 0-3
+    .sound_status_i (4'd0),    // SOUNDCNT_X bits 0-3 come from gba_apu (sound_rdata)
+    .sound_rdata_i  (sound_rdata),
     .serial_data0_i (16'd0),   // SCD0 (received)
     .serial_data1_i (16'd0),   // SCD1
     .serial_data2_i (16'd0),   // SCD2
@@ -1171,7 +1232,7 @@ io_registers io_registers (
     .tm3_count_i (tm3_count), .tm3_control_i (tm3_control),
     .dma_disable_i (dma_disable),
     //---------------- Direct Sound FIFO write strobes ----------------
-    //  No sound DMA path wired yet — leave outputs open.
+    //  gba_apu decodes FIFO writes from the bus itself — leave outputs open.
     .fifo_a_we_o	(),
     .fifo_b_we_o	(),
     .fifo_a_byteena_o (),
@@ -1713,8 +1774,14 @@ dma #(.SRC_MASK(32'h07FFFFFF), .DST_MASK(32'h07FFFFFF)) dma0 (
     .nIRQ		(nirq_dma0)
 );
 
+// Sound FIFO requests go to whichever of DMA1/DMA2 targets that FIFO.
+wire dma1_sound_start = (sound_dma_req_a && (dma1dad_o[27:0] == 28'h40000A0)) ||
+                        (sound_dma_req_b && (dma1dad_o[27:0] == 28'h40000A4));
+wire dma2_sound_start = (sound_dma_req_a && (dma2dad_o[27:0] == 28'h40000A0)) ||
+                        (sound_dma_req_b && (dma2dad_o[27:0] == 28'h40000A4));
+
 // DMA1 channel
-dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma1 (
+dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF), .FIFO_CAPABLE(1'b1)) dma1 (
     .clock		(clock),
     .dmasad_o	(dma1sad_o),
     .dmadad_o	(dma1dad_o),
@@ -1723,7 +1790,7 @@ dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma1 (
     .data_i	    (data_bus),
     .vblank		(ppu_vblank_start),
     .hblank		(ppu_hblank_dma_start),
-    .special    (1'b0),
+    .special    (dma1_sound_start),
     .halt       (dma_mem_hold),
     .priority_hold (dma_priority_hold[1]),
     .cpu_cycle_accepted (cpu_cycle_accepted),
@@ -1741,7 +1808,7 @@ dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma1 (
 );
 
 // DMA2 channel
-dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma2 (
+dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF), .FIFO_CAPABLE(1'b1)) dma2 (
     .clock		(clock),
     .dmasad_o	(dma2sad_o),
     .dmadad_o	(dma2dad_o),
@@ -1750,7 +1817,7 @@ dma #(.SRC_MASK(32'h0FFFFFFF), .DST_MASK(32'h07FFFFFF)) dma2 (
     .data_i	    (data_bus),
     .vblank		(ppu_vblank_start),
     .hblank		(ppu_hblank_dma_start),
-    .special    (1'b0),
+    .special    (dma2_sound_start),
     .halt       (dma_mem_hold),
     .priority_hold (dma_priority_hold[2]),
     .cpu_cycle_accepted (cpu_cycle_accepted),
@@ -1864,7 +1931,7 @@ pll  pll(
 
 assign nrst = KEY[0];
 assign tap_en = SW[9];
-assign LEDR[0] = clock;
+assign LEDR[0] = SW[2] ? (audio_config_done && !audio_nack) : clock;
 assign LEDR[1] = !(CPSR[7] || CPSR[6]);
 // LCD bring-up status LEDs (LEDR[2:0] keep their CPU-debug meaning):
 assign LEDR[3] = lcd_init_done;      // steady ON = init sequence completed
