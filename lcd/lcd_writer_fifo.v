@@ -25,12 +25,10 @@ module lcd_writer_fifo #(
     input  wire        frame_start,
     output wire        frame_dropped  // high while the current source frame is being dropped
 );
-    // Prototype: a DEEP row-buffer FIFO (vs the 2-buffer lcd_writer) to absorb the per-row
-    // producer/consumer rate mismatch across a frame and drain it in VBlank. Buffer granularity
-    // uses a textbook gray-code async FIFO (hence NBUF must be 2^k); each entry is one COLS-pixel
-    // source row. The read side applies the 2x horizontal + 2x vertical upscale (rHalf/read_row)
-    // and pops a buffer only after its second vertical pass. Async read of buf_mem is fine in sim;
-    // a synthesis pass may force a registered read (which shifts the pull protocol by one cycle).
+    // Deep row-buffer FIFO (LCD_FRAMEBUF=0 mode): absorbs the per-row PPU/LCD rate mismatch
+    // across a frame and drains in VBlank. Gray-code async FIFO of COLS-pixel rows (NBUF = 2^k).
+    // Read side does the 2x2 upscale (rHalf/read_row) and pops a row after its second vertical
+    // pass. buf_mem read is registered (M10K, 1-cycle latency, see the read block).
     localparam integer AW = $clog2(NBUF);   // buffer-index width; pointer width is AW+1
 
     reg [15:0] buf_mem [0:NBUF*COLS-1];      // flattened: addr = buf*COLS + col

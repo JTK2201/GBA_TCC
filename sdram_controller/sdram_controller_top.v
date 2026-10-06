@@ -71,7 +71,7 @@ wire [3:0] sram_wait_edges = (sram_wait == 2'b00) ? 4'd4 :
                                                     4'd8;
 // A DMA consumes `ready` directly rather than through the registered nWAIT,
 // so it needs one more edge for the same bus length (as gamepak_rom's
-// dma_base_wait). The slower auto-precharge controller used to hide this.
+// dma_base_wait).
 wire [3:0] min_wait_base = is_cartram ? sram_wait_edges :
                            is_ewram   ? (is_word ? 4'd5 : 4'd2) :
                                         4'd0;
@@ -103,10 +103,9 @@ wire wr_start_fast = beat_start && wr_en;
 // which stores one flash byte per halfword with its erase tag.
 // A word access ignores addr[1:0] (the ARM core rotates misaligned load data
 // itself), so its two half-beats start at the aligned halfword.
-// EWRAM alternates its 2 KiB rows between bank 0 and bank 1 (above cart RAM's
-// rows 0-127 there): with one bank, code touching two nearby rows (LZ77 back
-// references into the previous row, source and destination buffers) reopened
-// a row on every access, and a row miss does not fit the 3-cycle EWRAM access.
+// EWRAM alternates its 2 KiB rows between banks 0 and 1 (above cart RAM's rows
+// 0-127) so two nearby rows stay open: a row miss does not fit the 3-cycle
+// EWRAM access.
 // Mapped index = {bank[1:0], row[12:0], column[9:0]}.
 wire [24:1] haddr = {addr[24:2], addr[1] & ~is_word};
 wire [16:0] ewram_idx = haddr[17:1];
@@ -173,14 +172,11 @@ wire        core_word      = beat_start ? is_word          : word_r;
 wire [31:0] rd_data_i;
 wire        rd_last;
 
-// The core's capture register loads the final halfword on the same SDRAM edge
-// that raises `done_fast` (via `rd_last`) and holds it until the next read
-// captures, which cannot happen before the consumer has taken it. Formatting it
-// directly keeps data and completion on one edge: whichever edge first sees the
-// completion (a CPU or DMA edge, or a clock_n prefetch fill capture, at any
-// latency phase) sees data at least one SDRAM clock old. A registered copy
-// loaded one clock later made a completion seen on that next edge return the
-// previous beat's data on the FPGA, where CPU edges coincide with SDRAM edges.
+// Read data is formatted straight from the core capture register, which loads
+// on the same SDRAM edge that raises done_fast (rd_last) and holds until the
+// next read. Any edge that sees completion therefore sees data >= 1 SDRAM clk
+// old. Do NOT register it again: a later copy returns the previous beat's data
+// when a CPU edge coincides with an SDRAM edge (README).
 // Word loads return the full 32 bits the core assembled (low half in [15:0],
 // high half in [31:16]). Byte loads select the addressed lane of the low half
 // and optionally sign-extend. Halfword loads zero-extend the low half.

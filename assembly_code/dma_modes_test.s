@@ -1,26 +1,13 @@
 @ ==============================================================================
 @ dma_modes_test.s - DMA control-mode diagnostic for gba_rev0
 @
-@ This is a standalone hardware test. It covers DMA control modes, local-memory
-@ transfers, and SDRAM-backed EWRAM/PAK_ROM transfers.
+@ Standalone hardware test: DMA control modes, local-memory and SDRAM-backed
+@ EWRAM/PAK_ROM transfers. Phases 8/9/A/B wait for a VBlank/HBlank/Special event
+@ (R0 = 0x80/0x90/0xA0/0xB0, then 0xB8 for the second VBlank of phase B).
+@ Failure: R7 = phase, R0 = 0xPC (P phase, C check), R8 = observed, R9 = expected,
+@ R10 = checked address.
 @
-@ Manual timing phases:
-@   * Phase 8: pulse the VBlank input after R0 shows 0x80.
-@   * Phase 9: pulse the HBlank input after R0 shows 0x90.
-@   * Phase A: pulse VBlank after R0 shows 0xA0. Current RTL maps Special to
-@              VBlank; channel-specific sound/video special requests are absent.
-@   * Phase B: pulse VBlank after R0 shows 0xB0, release it, then pulse it
-@              again after R0 shows 0xB8.
-@
-@ Failure reporting:
-@   R7  = phase
-@   R0  = 0xPC: P = phase, C = check within phase
-@   R8  = observed value
-@   R9  = expected value
-@   R10 = checked address
-@
-@ DMA IRQ is covered by dma_irq_memory_test.s. DMA3 Game Pak DRQ has no request
-@ input in the current RTL and is not tested here.
+@ DMA IRQ: see dma_irq_memory_test.s. DMA3 Game Pak DRQ is not tested (no request input).
 @ ==============================================================================
 
     .arch   armv4t
@@ -348,7 +335,7 @@ phase_hblank:
     CHECK_EQ 0x02, R5
 
 @ ==============================================================================
-@ PHASE A - DMA3: Special start timing (currently VBlank-gated in RTL)
+@ PHASE A - DMA3: Special start timing (video capture: one request per scanline)
 @ ==============================================================================
 phase_special:
     MOV     R7, #0x0A

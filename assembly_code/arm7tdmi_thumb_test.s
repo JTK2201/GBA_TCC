@@ -1,15 +1,7 @@
 @ ==============================================================================
-@ ARM7TDMI Thumb Instruction Set Test Suite
-@ ARM DDI 0029E, §5 - 19 Thumb instruction formats
-@
-@ Exercises every Thumb format supported by the custom ARM7TDMI core
-@ (decoder.v parameters Mv_Shift_Reg .. L_Branch_Link, plus Interrupt_T).
-@
-@ Flow:
-@   - boot in ARM mode (CPU resets with T=0)
-@   - set SP, then BX into the Thumb block
-@   - run all Thumb tests
-@   - halt in Thumb mode (B .)
+@ ARM7TDMI Thumb instruction-set test: every Thumb format (1-19) the core supports
+@ (decoder.v Mv_Shift_Reg .. L_Branch_Link, plus Interrupt_T). No self-check; read
+@ registers. Boots in ARM (T=0), sets SP, BX into Thumb, halts in Thumb (B .).
 @ ==============================================================================
 
     .arch   armv4t
@@ -356,9 +348,7 @@ sec_t_cond_branch:
 13:
 
 @ ==============================================================================
-@ §17  Format 17: Software Interrupt  (SWI #imm8)
-@ NOTE: SWI vector at 0x00000008 must restore PC via MOVS PC, LR
-@ (same caveat as the ARM-mode test).
+@ §17  Format 17: Software Interrupt  (SWI #imm8; vector 0x08 must MOVS PC, LR)
 @ ==============================================================================
 sec_t_swi:
     SWI   #0

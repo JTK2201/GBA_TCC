@@ -1,34 +1,16 @@
 // =============================================================================
 //  sd_spi_ctrl.v
-//  SD card initialization, block reading and block writing over SPI.
+//  SD card init, block read and block write over SPI; one FSM owning the PHY.
 //
-//  Initialization:
-//      >=74 dummy clocks with CS high -> CMD0 -> CMD8 -> CMD55+ACMD41 (polled)
-//      -> CMD58 (capture CCS)
-//  CCS selects the addressing mode for reads: SDHC/SDXC take a block address,
-//  standard-capacity cards take a byte address. Getting this wrong reads the
-//  wrong place with no error, so it is captured and applied, never assumed.
-//
-//  Reading: one block uses CMD17, several use CMD18 followed by CMD12. Bytes
-//  leave on `out_valid`/`out_byte` with no backpressure -- the consumer must
-//  keep up. At 8.5 MHz SCLK a byte arrives every 16 clocks against a ~6 clock
-//  SDRAM halfword write, so the margin is ample.
-//
-//  Writing (saves): one block uses CMD24 (token 0xFE), several use CMD25
-//  (token 0xFC per block, stop-tran token 0xFD after the last). Each block is
-//  a gap byte, the token, 512 data bytes, two dummy CRC bytes, the card's data
-//  response (xxx0_0101 = accepted) and a busy poll until MISO reads 0xFF.
-//  Data bytes are pulled with a valid/ready handshake (`in_ready`/`in_valid`):
-//  SCLK is ours, so a slow producer only pauses the clock.
-//
-//  Any failure ends in S_ERROR (CS high) until reset, with rd_error or
-//  wr_error set. The caller decides whether that is fatal (ROM) or not (saves).
-//
-//  This module owns the PHY and muxes it between the command layer and its own
-//  raw byte transfers (dummy clocks, data payload, busy polling).
-//
-//  Note on structure: init, block read and block write are one sequential FSM
-//  because splitting them would only add handshakes around the shared PHY.
+//  Init: >=74 clocks CS high -> CMD0 -> CMD8 -> CMD55+ACMD41 (polled) -> CMD58.
+//  CCS from CMD58 picks block (SDHC/XC) vs byte addressing: captured, never
+//  assumed (wrong mode reads the wrong place silently).
+//  Read: CMD17 / CMD18+CMD12. out_valid has NO backpressure (consumer must keep
+//  up: 16 clk/byte at 8.5 MHz SCLK vs ~6 clk per SDRAM halfword write).
+//  Write: CMD24 (token FE) / CMD25 (FC per block, FD stop): gap, token, 512 B,
+//  2 dummy CRC, data response (xxx00101 = accepted), busy poll until 0xFF.
+//  in_valid/in_ready may stall: SCLK is ours, so a slow producer pauses it.
+//  Failure -> S_ERROR (CS high) until reset with rd_error/wr_error.
 // =============================================================================
 
 `timescale 1ns / 1ps

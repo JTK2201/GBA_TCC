@@ -331,7 +331,7 @@ wire thumb_hi_pc_write = !instruct_dec[8] && instruct_dec[7] &&
 
 // A data-processing Rd of R15 writes PC and refills the pipeline, except for the
 // test ops TST/TEQ/CMP/CMN (opcode 10xx), which have no destination: their Rd
-// field must not flush the pipeline (jsmolka arm.gba test 235).
+// field must not flush the pipeline.
 wire dp_writes_pc_reg = (instruct_reg[15:12] == 4'b1111) && (instruct_reg[24:23] != 2'b10);
 wire dp_writes_pc_dec = (instruct_dec[15:12] == 4'b1111) && (instruct_dec[24:23] != 2'b10);
 
@@ -507,26 +507,26 @@ wire multiple_store_sequence = !Load_f &&
 always @(*) begin
 	// Instruction Decoding
 	if (thumb_state == 0) begin
-	// Modo ARM
+	// ARM state
 		if (instruct_reg[27:25] == 3'b000 && instruct_reg[4] && instruct_reg[7]) begin
 			if (instruct_reg[24:22] == 3'b000 && instruct_reg[6:5] == 2'b00) begin 
-				// Multiply e Multiply-Acumulate
+				// MUL / MLA
 				Inst_decoded = Mult;
 			end else if(instruct_reg[24:23] == 2'b01 && instruct_reg[6:5] == 2'b00) begin
-				// Multiply e Multiply-Acumulate Long
+				// UMULL / UMLAL / SMULL / SMLAL
 				Inst_decoded = Mult_L;
 			end else if (instruct_reg[24:23] == 2'b10 && instruct_reg[21:20] == 2'b00 && instruct_reg[6:5] == 2'b00) begin
 				// Single Data Swap
 				Inst_decoded = SD_Swap;
 			end else begin
-				//Halfword Load/Store
+				// Halfword / signed byte load-store
 				Inst_decoded = HW_LS;
 			end
 		end else if (instruct_reg[27:25] == 3'b000 && instruct_reg[24:20] == 5'b10010 && instruct_reg[4] && instruct_reg[6:5] == 2'b00) begin
-			// Brand and Exchange
+			// BX
 			Inst_decoded = BranchX;
 		end else if (instruct_reg[27:26] == 2'b00) begin
-			//Data Processing
+			// Data processing, MRS, MSR
 			if (instruct_reg[25:23] == 3'b010 && instruct_reg[21:16] == 6'b001111) begin
 				Inst_decoded = MRS;
 			end else if (instruct_reg[24:23] == 2'b10 && instruct_reg[21:20] == 2'b10 && instruct_reg[15:12] == 4'b1111) begin
@@ -562,7 +562,7 @@ always @(*) begin
 			Inst_decoded = NOP;
 		end
 	end else begin
-		// Modo Thumb
+		// Thumb state
 		if (instruct_reg == 0) begin
 			Inst_decoded = NOP;
 		end else begin
@@ -793,7 +793,7 @@ always @(posedge CLK) begin
 					PSR_sel_f		<= instruct_reg[22];
 					
 					Reg_bank_en		<= 1;
-					PSR_rd_en		<= 1; // Rm <= CPSR
+					PSR_rd_en		<= 1; // port B reads CPSR/SPSR (PSR_sel_f)
 	
 					opcode_o		<= MOV;
 					Rd_o			<= instruct_reg[15:12];
@@ -817,11 +817,11 @@ always @(posedge CLK) begin
 					cycle_count		<= 2'b11;
 					cycles_types	<= {S,I};
 
-					opcode_o		<= MOV; // MOV initial mult result do Rd
+					opcode_o		<= MOV; // Rd <= product (Bus B)
 					set_condition_f <= instruct_reg[20];
 					Acumulate_f		<= instruct_reg[21];
 
-					// Abus <= Rs_o and Bbus <= multiplier_o (Rm_o goes to Multiplier directly)				
+					// Bus A = Rs, Bus B = product; Rm feeds the multiplier directly
 					Bus_A_sel 		<= Rs;
 					Bus_B_sel 		<= Multiplier_Lo;
 					Reg_bank_en 	<= 0;
@@ -837,14 +837,14 @@ always @(posedge CLK) begin
 					cycle_count		<= 3'b111;
 					cycles_types	<= {S,I,I};
 
-					opcode_o		<= MOV; // MOV initial mult result do Rd
+					opcode_o		<= MOV; // Rd <= product (Bus B)
 					set_condition_f <= instruct_reg[20];
 					Acumulate_f		<= instruct_reg[21];
 					Mult_Long_f		<= instruct_reg[23];
 					Sign_f			<= instruct_reg[22];
 					set_multi_cycle	<= 1;
 
-					// Abus <= Rs_o and Bbus <= multiplier_o (Multiplier receive Rm_o directly)				
+					// Bus A = Rs, Bus B = product; Rm feeds the multiplier directly
 					Bus_A_sel 		<= Rs;
 					Bus_B_sel 		<= Multiplier_Lo;
 					Reg_bank_en 	<= 0;
@@ -901,8 +901,8 @@ always @(posedge CLK) begin
 				    (instruct_reg[15:12] == 4'b1111))
 					MAS				<= instruct_reg[5] ? 2'b01 : 2'b00;
 
-					// Add/Sub Rn +- Offset into Addr register if pre indexing. The sum is always written into a Writeback_reg.
-					// If post indexing, Addr register receives Rn through PC_bus
+					// Rn +- offset is always on the ALU (base writeback value); the address is
+					// that sum when pre-indexed, plain Rn (Rn_bus) when post-indexed.
 					Wr_Data_reg_en	<= ~instruct_reg[20];
 					Addr_reg_sel	<= instruct_reg[24] ? ALU_bus : Rn_bus; // Addr_reg, if post indexing, receives Rn
 					Bus_A_sel 		<= Rn;
@@ -929,8 +929,8 @@ always @(posedge CLK) begin
 				    (instruct_reg[15:12] == 4'b1111))
 					MAS				<= instruct_reg[22] ? 2'b00 : 2'b10;
 
-					// Add/Sub Rn +- Offset into Addr register if pre indexing. The sum is always written into a Writeback_reg.
-					// If post indexing, Addr register receives Rn through PC_bus
+					// Rn +- offset is always on the ALU (base writeback value); the address is
+					// that sum when pre-indexed, plain Rn (Rn_bus) when post-indexed.
 					Wr_Data_reg_en	<= ~instruct_reg[20];
 					B_shifter_en 	<= instruct_reg[25] ? 1'b1 : 1'b0;
 					Addr_reg_sel	<= instruct_reg[24] ? ALU_bus : Rn_bus; // Addr_reg, if post indexing, receives Rn
@@ -945,10 +945,7 @@ always @(posedge CLK) begin
 					Shift_o			<= instruct_reg[11:4];
 				end
 				Undf: begin
-					//cycle_count		<= 4'b1111;
-					//cycles_types	<= {S,S,I,N};
-					
-					// Undef instruction
+					// Undefined instruction exception
 					cycle_count    <= 4'b111; // 3 cycles: SPSR/LR save + vector fetch, 2 cycle refill
       				cycles_types   <= {S,S,I};
 
@@ -1446,9 +1443,7 @@ always @(posedge CLK) begin
 					Imm_o			<= {{15{instruct_reg[7]}}, instruct_reg[7:0], 1'b0}; // sign-extend 8b -> 24b
 				end
 				Interrupt_T: begin
-					// Format 17: SWI Value8 (mirrors ARM Interrupt_A timing)
-					//cycle_count 	<= 3'b111;
-					//cycles_types	<= {S,S,N};
+					// Format 17: SWI Value8 (same timing as ARM Interrupt_A)
 					cycle_count    <= 4'b111; // 3 cycles: SPSR/LR save + vector fetch, 2 cycle refill
 					cycles_types   <= {S,S,I};
 
@@ -1499,20 +1494,18 @@ always @(posedge CLK) begin
 					Link_f			<= instruct_reg[11]; // on H=1, reg_bank captures next_PC into LR
 
 					Reg_bank_en		<= 1;
-					//B_shifter_en	<= 1;
 					Bus_B_sel		<= Immediate;
 					signEx_f 		<= 1;
 
 					opcode_o		<= ADD;
-					// OffsetHigh is signed; OffsetLow is the unsigned low part of the same displacement.
-					//Shift_o			<= instruct_reg[11] ? 8'b00001000 : 8'b01100000; // H=1: LSL #1, H=0: LSL #12
+					// Offsets are pre-shifted in Imm_o (no barrel shift): H=0 signed << 12,
+					// H=1 unsigned << 1 (low part of the same displacement).
 
 					if (instruct_reg[11]) begin
 						// H=1: PC = LR + (offset << 1). Flush pipeline like ARM Branch.
 						cycle_count		<= 3'b111;
 						cycles_types	<= {S,S,N};
 						Addr_reg_sel	<= ALU_bus;
-						//Writeback_en 	<= 1;
 						Rn_o			<= 4'b1110; // LR
 						Rd_o			<= 4'b1111; // PC
 						Imm_o			<= {12'b0, instruct_reg[10:0], 1'b0};
@@ -1613,7 +1606,6 @@ always @(posedge CLK) begin
 				Addr_reg_sel 	<= Incrementer_bus;
 			end
 			HW_LS: begin
-				//Writeback_en <= Pre_Pos_Indx_f ? (Write_Back_f ? 1'b1 : 1'b0) : 1'b1;
 				data_abort_pending <= ~ABORT_r;
 				if (instruct_dec[15:12] == 4'b1111 && Load_f) begin
 					case (cycle_count[4:0])
@@ -1664,7 +1656,6 @@ always @(posedge CLK) begin
 				end
 			end
 			SD_LS: begin
-				//Writeback_en <= Pre_Pos_Indx_f ? (Write_Back_f ? 1'b1 : 1'b0) : 1'b1;
 				data_abort_pending <= ~ABORT_r;
 				if (instruct_dec[15:12] == 4'b1111 && Load_f) begin
 					case (cycle_count[4:0])

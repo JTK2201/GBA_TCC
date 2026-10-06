@@ -154,11 +154,9 @@ module arm7tdmi_top (
     localparam [5:0] THUMB_LOAD_ADDR   = 6'd27;
     localparam [5:0] BD_LS_INST        = 6'd10;
 
-    // BX writes the raw register value through the ALU, including its state
-    // selector in bit 0. The architectural PC write already strips that bit;
-    // give the parallel refill-address path the same alignment so an odd Thumb
-    // target cannot become a permanently misaligned instruction request.
-    // Thumb literal loads instead use Align(PC, 4) as their address base.
+    // BX: strip bit 0 on the refill-address path too (as the PC write does),
+    // else an odd Thumb target stays misaligned. Thumb literal loads use
+    // Align(PC, 4).
     wire [31:0] address_alu_bus = set_thumb_bit
                                ? (Rm_data[0]
                                   ? {Alu_bus[31:1], 1'b0}
@@ -269,14 +267,9 @@ module arm7tdmi_top (
         endcase
     end
 
-    // Misaligned single-word loads return the aligned word rotated right by
-    // 8 * A[1:0] (ARM7TDMI; jsmolka arm.gba test 355). The amount is latched on
-    // the edge that captures the load data into Mem_Data_reg_in (the decoder's
-    // Data_o <= DIN), i.e. with that data access's address and size.
-    // A halfword load from an odd address (tests 408/409) returns the aligned
-    // halfword H rotated right by 8 (LDRH), or the odd byte H[15:8] sign
-    // extended (LDRSH); the memories return H in bits [15:0] (and sign-extend
-    // it themselves, which leaves bits [15:8] intact).
+    // Misaligned loads: LDR -> aligned word ROR 8*A[1:0]; odd LDRH -> H ROR 8;
+    // odd LDRSH -> sign-extended H[15:8] (memories return H in [15:0]). The
+    // amount is latched with the load data (decoder Data_o <= DIN).
     reg  [1:0]  load_rot = 2'd0;
     reg         half_rot = 1'b0;
     reg         half_rot_signed = 1'b0;

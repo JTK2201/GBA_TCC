@@ -1,38 +1,15 @@
 // =============================================================================
 //  cart_rtc.v
-//  Game Pak GPIO port (0x080000C4-0x080000C9) with a Seiko S-3511A real-time
-//  clock behind it, as on Pokemon Ruby/Sapphire/Emerald carts.
+//  Game Pak GPIO (0x080000C4-C9, any ROM mirror) + Seiko S-3511A RTC, as on
+//  Pokemon Ruby/Sapphire/Emerald. clock = CPU clock; state advances on
+//  cycle_done. Protocol/encodings: memory/README.md.
 //
-//  GPIO registers (cart address, any ROM wait-state mirror):
-//    C4  data       [3:0] pin levels: 0 = SCK, 1 = SIO, 2 = CS, 3 unused
-//    C6  direction  [3:0] 1 = GBA drives the pin
-//    C8  control    [0]   1 = registers readable; 0 = reads return ROM data
-//  Stores to C4..C9 are captured here; the access itself still runs through
-//  the normal Game Pak path (SDRAM handshake and WAITCNT timing unchanged).
-//  Loads are overridden only while control[0] = 1 (`rd_hit`).
-//
-//  Pins seen by the RTC: a pin the GBA drives takes the data latch; an
-//  undriven pin reads low. The latch keeps every written bit, so a game that
-//  writes CS/SCK before setting the direction (pokeemerald SiiRtcGetStatus
-//  after power-on) raises CS when the direction write lands.
-//
-//  S-3511A serial protocol (pokeemerald siirtc.c; mGBA gpio.c):
-//    CS rising (SCK high) starts a transfer; CS low ends it.
-//    Command byte, MSB first, sampled on SCK rising: 0110 ccc r.
-//      c = 0 reset (status = 0, 2000-01-01 00:00:00), 1 status (1 byte),
-//          2 date+time (7 bytes), 3 time (3 bytes); others take no data.
-//    Data bytes LSB first. Writes are sampled on SCK rising; reads drive SIO
-//    with the next bit on each SCK rising (valid while SCK is high).
-//    Date+time bytes, BCD: year (00-99), month, day, weekday (0-6), hour,
-//    minute, second. 24-hour mode (status bit 6): hour 00-23. 12-hour mode:
-//    hour 00-11 with bit 6 = PM.
-//    Status bits: 7 power-fail (always 0 here), 6 24-hour, 5 INTAE, 3 INTME,
-//    1 INTFE (stored and read back; no interrupt is generated).
-//
-//  Power-on state: 24-hour mode, power-fail clear, INIT_* date. The FPGA has
-//  no battery, so the clock restarts from INIT_* after every reset; the game
-//  only needs it valid and advancing (Emerald keeps its own offset in the save).
-//  The clock advances once per CLK_HZ cycles of `clock`.
+//    C4 data [3:0] pins: 0 SCK, 1 SIO, 2 CS     C6 direction (1 = GBA drives)
+//    C8 control [0]: 1 = GPIO readable, 0 = reads return ROM data
+//  Stores are snooped; the access still runs the normal Game Pak path. Loads
+//  are overridden only while control[0]=1 (rd_hit). Undriven pins read low;
+//  the data latch keeps every written bit (CS rises when direction lands).
+//  No battery: restarts at INIT_* (24 h mode) every reset; ticks every CLK_HZ.
 // =============================================================================
 
 module cart_rtc #(

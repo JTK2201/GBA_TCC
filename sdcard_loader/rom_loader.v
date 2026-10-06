@@ -1,65 +1,26 @@
 // =============================================================================
 //  rom_loader.v
-//  Boot-time loader: microSD (raw sectors) -> SDRAM Game Pak aperture.
+//  Boot-time loader: microSD raw sectors -> SDRAM Game Pak (0x8000000 up).
+//  clk = clock_n (SDRAM host clock, no CDC).
 //
-//  Sequence:
-//      init card -> read the descriptor sector at DESC_LBA -> check the "GBAR"
-//      magic -> take rom_length_bytes -> stream ceil(len/512) blocks from
-//      DESC_LBA+1, assembling byte pairs into halfwords and writing them to
-//      0x8000000 upwards -> assert loader_done.
+//  init card -> descriptor at DESC_LBA ("GBAR", length, save_lba, rom_sum) ->
+//  stream ceil(len/512) blocks from DESC_LBA+1 -> verify rom_sum (SPI has no
+//  data CRC) -> optional FLASH1M tag fill / save restore -> loader_done.
+//  Card layout and save slots: sdcard_loader/README.md.
 //
-//  Descriptor sector layout, little-endian:
-//      0x00 .. 0x03   magic "GBAR"
-//      0x04 .. 0x07   rom_length_bytes
-//      0x08 .. 0x0B   save_lba: first sector of the save region (below)
-//      0x0C .. 0x0F   rom_sum: 32-bit sum of the ROM halfwords as written to
-//                     SDRAM (odd length: last halfword's high byte is 0xFF)
-//
-//  SPI mode does not check data CRCs, so a bit error on the card link would
-//  otherwise corrupt the ROM silently. The loader sums every halfword it writes
-//  and refuses to release the CPU (ERR_CHECKSUM) if the sum differs.
-//
-//  Byte order follows code/assembly_code/gba_to_mif.py exactly:
-//  the first byte of a pair is the low half of the halfword. Getting this
-//  backwards produces no error anywhere, so it is pinned by the testbench.
-//
-//  SDRAM host handshake: present addr/data/wr_en, hold them
-//  stable, sample `sdram_busy` only from the following cycle, and advance the
-//  address only once it is low. `sdram_wr_en` stays high between halfwords --
-//  dropping it would make `busy` fall spuriously, since the wrapper computes
-//  busy = access && ... . The address changing is what launches the next beat.
-//
-//  Save type: the ROM stream is scanned for the SDK library tag "FLASH1M_V"
-//  (as flashcarts do). If found, `save_flash1m` rises and, after the checksum
-//  passes, the loader zero-fills the 128 Ki-halfword FLASH1M tag region of Cart
-//  RAM (see code/memory/cart_flash.v) so the emulated chip starts blank. Other
-//  ROMs keep the plain SRAM Cart RAM and skip the fill.
-//
-//  RTC: the Seiko RTC library tag "SIIRTC_V" raises `rtc_present`, which
-//  enables the Game Pak GPIO/RTC emulation (code/memory/cart_rtc.v).
-//
-//  Saves on the card. The save region at save_lba holds two slots, A at
-//  save_lba and B at save_lba + 257. Each is a header sector followed by the
-//  raw .sav image (32/64/128 KiB = 64/128/256 sectors). Header, little-endian:
-//      0x00 "GBSV" | 0x04 type (1 SRAM, 2 FLASH512, 3 FLASH1M) | 0x08 size
-//      0x0C seq | 0x10 data_sum (32-bit sum of LE halfwords) | 0x14 rom_sum
-//  The writer (save_writer.v) writes the data first and the header last, into
-//  the slot not holding the newest save, so a power cut mid-write leaves the
-//  other slot intact. At boot, after the ROM checksum passes and the save type
-//  is known, the newest valid slot (magic, type, size and rom_sum all match;
-//  the highest seq) is streamed into Cart RAM: SRAM as byte pairs, flash as
-//  {tag 1, byte} per halfword (cart_flash's counters reset to 1, so every byte
-//  reads back as programmed). A data_sum mismatch falls back to the other
-//  slot, then to the blank fill. A save problem never stops the boot: it
-//  raises `save_warn`, and a card error also clears `save_en`.
-//
-//  After loader_done the card stays initialized for the save writer, which
-//  reaches it through the sw_* port. That port refuses (sw_error) any write
-//  outside the save region, and the region itself is only enabled when it
-//  starts after the ROM image.
-//
-//  Any failure stops with loader_error and a code, and never asserts
-//  loader_done -- releasing the CPU into stale SDRAM must not be possible.
+//  Invariants:
+//  - First byte of a pair = low half of the halfword (as gba_to_mif.py; a swap
+//    raises no error anywhere, so the testbench pins it).
+//  - SDRAM handshake: hold addr/data/wr_en, sample sdram_busy from the next
+//    cycle, advance only when low. Keep sdram_wr_en high between halfwords
+//    (dropping it makes busy fall spuriously); the address change launches
+//    the next beat.
+//  - Library tags in the ROM stream: "FLASH1M_V" -> save_flash1m,
+//    "SIIRTC_V" -> rtc_present.
+//  - A save problem never stops the boot (save_warn); any ROM failure stops
+//    with loader_error and NEVER asserts loader_done.
+//  - After done, the sw_* port serves save_writer and refuses writes outside
+//    the save region (enabled only if it starts after the ROM image).
 // =============================================================================
 
 `timescale 1ns / 1ps

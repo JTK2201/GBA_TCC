@@ -1,39 +1,12 @@
 @ ==============================================================================
-@ ARM7TDMI Exception & Interrupt Test Program
-@ Targets the Verilog soft-core in arm7tdmi_core/, integrated under
-@ arm7tdmi_project_sim.v (16 KB SRAM, INIT_FILE = this program's .mif).
-@
-@ Reference: ARM7TDMI Data Sheet, ARM DDI 0029E (Aug 1995)
-@   - §2.7  Exceptions
-@   - §3.6  Operating Modes
-@   - §3.7  Banked Registers
-@   - §3.8  Program Status Registers
-@   - §3.9  Exception entry / exit
-@
-@ Vector Table (§2.7, Table 2-1):
-@   0x00  Reset                  -> Supervisor, F=1 I=1
-@   0x04  Undefined Instruction  -> Undefined,         I=1
-@   0x08  Software Interrupt     -> Supervisor,        I=1
-@   0x0C  Prefetch Abort         -> Abort,             I=1
-@   0x10  Data Abort             -> Abort,             I=1
-@   0x14  Reserved
-@   0x18  IRQ                    -> IRQ,               I=1
-@   0x1C  FIQ                    -> FIQ,         F=1   I=1
-@
-@ Test strategy:
-@   R0 is an accumulator. Each handler XORs in a unique nibble marker so we
-@   can read off which exceptions fired and in what order from R0 / R4..R7.
-@
-@   Expected final values:
-@     R0 = 0x10 + 0x01 + 0x100 + 0x1000 + 0x10000 = 0x11111
-@     R4 = 0x11        snapshot after SWI
-@     R5 = 0x111       snapshot after Undef
-@     R6 = 0x1111      snapshot after IRQ
-@     R7 = 0x11111     snapshot after FIQ
-@
-@   The IRQ / FIQ pulses are produced by the testbench TCL (force nIRQ/nFIQ
-@   low for a few cycles). The main code spins in a polling loop, exiting
-@   when the handler bumps R0 to the expected value.
+@ ARM7TDMI exception & interrupt test (SWI, Undefined, IRQ, FIQ; Abort handlers are
+@ unused markers). Loaded as the BIOS image in gba_rev0_sim.v (INIT_FILE).
+@ R0 accumulates a unique marker per handler; expected final values:
+@   R0 = 0x10 + 0x01 + 0x100 + 0x1000 + 0x10000 = 0x11111
+@   R4 = 0x11 (after SWI), R5 = 0x111 (after Undef), R6 = 0x1111 (after IRQ),
+@   R7 = 0x11111 (after FIQ)
+@ IRQ/FIQ are pulsed externally (nIRQ = KEY[1], nFIQ = KEY[2] in gba_rev0_sim.v)
+@ while main spins; vector/exit-sequence reference: see README.md "interrupt_test.s".
 @ ==============================================================================
 
     .arch   armv4t
@@ -55,23 +28,10 @@ _start:
     B   fiq_handler          @ 0x1C FIQ
 
 @ ==============================================================================
-@ §2  RESET HANDLER -- initialise per-mode stack pointers, then enter main
-@
-@   CPSR_c immediates (CPSR[7:0]):
-@     0xD1 = I=1 F=1 mode=10001 (FIQ)
-@     0xD2 = I=1 F=1 mode=10010 (IRQ)
-@     0xD7 = I=1 F=1 mode=10111 (Abort)
-@     0xDB = I=1 F=1 mode=11011 (Undefined)
-@     0xD3 = I=1 F=1 mode=10011 (Supervisor)
-@     0x1F = I=0 F=0 mode=11111 (System)  -- main runs here
-@
-@   Stacks are placed at the top of the 16 KB SRAM (DEPTH_POW2 = 12):
-@     0x3F00  USR / SYS
-@     0x3E00  SVC
-@     0x3D00  IRQ
-@     0x3C00  FIQ
-@     0x3B00  UND
-@     0x3A00  ABT
+@ §2  RESET HANDLER -- set per-mode SPs (CPSR_c: 0xD1 FIQ, 0xD2 IRQ, 0xD7 ABT, 0xDB UND,
+@   0xD3 SVC, all I=F=1), then enter main in System mode (0x1F, I=F=0).
+@   SPs at the top of the 16 KB SRAM: USR/SYS 0x3F00, SVC 0x3E00, IRQ 0x3D00,
+@   FIQ 0x3C00, UND 0x3B00, ABT 0x3A00.
 @ ==============================================================================
 reset_handler:
     MSR     CPSR, #0xD1
@@ -127,17 +87,8 @@ end_test:
 
 @ ==============================================================================
 @ §4  EXCEPTION HANDLERS
-@
-@   Conventions per ARM DDI 0029E §3.9:
-@     SWI / Undef : LR already points to next sequential instruction
-@                   -> return with MOVS PC, LR
-@     IRQ / FIQ   : LR = (interrupted_pc + 4), one ahead of resume point
-@                   -> return with SUBS PC, LR, #4
-@     Prefetch Ab : LR = (aborted_pc + 4)  -> SUBS PC, LR, #4
-@     Data Abort  : LR = (aborting_pc + 8) -> SUBS PC, LR, #8
-@
-@   The MOVS / SUBS forms with PC as destination atomically copy SPSR back to
-@   CPSR, restoring the pre-exception mode and I/F bits.
+@   Return: SWI/Undef MOVS PC, LR; IRQ/FIQ/Prefetch Abort SUBS PC, LR, #4;
+@   Data Abort SUBS PC, LR, #8 (the S-form with PC copies SPSR back to CPSR).
 @ ==============================================================================
 swi_handler:
     ADD     R0, R0, #0x1

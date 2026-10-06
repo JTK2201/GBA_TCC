@@ -1,27 +1,12 @@
 // =============================================================================
 //  audio_codec.v
-//  WM8731 driver for the DE1-SoC line out (WM8731 datasheet PD Rev 4.8).
-//
-//  Clocking: the board top forwards clock_cpu (16.776 MHz) to AUD_XCK as the
-//  codec MCLK. The codec runs in Normal mode, 384fs (BOSR=1, SR=1000, the
-//  44.1 kHz row for a 16.9344 MHz MCLK), so fs = 16.776 MHz / 384 = 43.69 kHz.
-//  This module runs on the same clock and is the I2S master: BCLK = MCLK/6
-//  (64 BCLK per frame), LRCK = BCLK/64. Every output is registered from one
-//  counter, so BCLK, LRCK and DACDAT change together; DACDAT changes with the
-//  BCLK falling edge and is stable for 3 MCLK (179 ns) around the rising edge
-//  (tDST/tDHT 10 ns).
-//
-//  I2S: LRCK low = left. The MSB is on the 2nd BCLK rising edge after an LRCK
-//  edge (slot 1); slots 1-16 carry the 16-bit sample, the rest are 0. The
-//  stereo sample is latched once per frame, before the left word starts.
-//
-//  Configuration: after reset an I2C (2-wire, write-only) master sends the
-//  CONFIG words below to address 0x34 (CSB=0), at ~100 kHz. It never waits on
-//  ACK: a missing ACK only sets the sticky `nack` flag (shown on an LED).
-//  The headphone volume (R2, both channels, zero-cross) comes from
-//  `hp_volume`; after configuration any change re-sends only that word.
-//  The order follows the datasheet's pop-free power-up sequence: everything
-//  but OUTPD powered first, then the other registers, ACTIVE, and OUTPD last.
+//  WM8731 driver (DE1-SoC line out). clk = clock_cpu, also forwarded as MCLK
+//  (AUD_XCK); 384fs -> fs = 43.69 kHz. I2S master: BCLK = MCLK/6, LRCK =
+//  BCLK/64, LRCK low = left, MSB in slot 1; all pins from one counter, DACDAT
+//  stable 3 MCLK around BCLK rising. Sample latched once per frame.
+//  Config: write-only I2C (~100 kHz, addr 0x34) in the pop-free order below;
+//  never waits on ACK (sticky `nack`). hp_volume changes re-send only R2.
+//  Register table and board notes: audio/README.md.
 // =============================================================================
 
 `timescale 1ns / 1ps

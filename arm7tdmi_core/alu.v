@@ -1,33 +1,8 @@
 // =============================================================================
-// ARM7TDMI ALU Module (32-bit)
-// =============================================================================
-// 
-// Reference: ARM7TDMI Data Sheet (ARM DDI 0029E)
-// - Section 1.4: ARM7TDMI Core Diagram (32-bit ALU block)
-// - Section 4.5: Data Processing Instructions (pages 4-10 to 4-17)
-//   - Table 4-3: ARM Data processing instructions (opcode mapping and actions)
-//   - Section 4.5.1: CPSR flags (logical vs arithmetic classification,
-//     C/V flag rules, N/Z from result[31] and zero check)
-// - THUMB Format 4 ALU operations (Section 5.4) reuse the same ALU hardware
-// 
-// This module implements the 32-bit ALU for FPGA synthesis.
-// It is purely combinational (no clock) to match the ARM7TDMI datapath.
-// Barrel-shifter output is pre-applied to op_b; shifter_carry is provided
-// separately for logical operations.
-//
-// Inputs:
-//   op_a          : 32-bit operand A (usually from register bank)
-//   op_b          : 32-bit operand B (barrel shifter output)
-//   alu_opcode    : 4-bit opcode (instruction bits [24:21])
-//   cpsr_c        : Current CPSR C flag (used only by ADC/SBC/RSC)
-//   shifter_carry : Carry-out from barrel shifter (used by logical ops)
-//
-// Outputs:
-//   result        : 32-bit ALU result
-//   n, z, c, v    : NZCV flags (N/Z always from result; C/V depend on op class)
-// 
-// Synthesis note (FPGA): Uses native + operator for carry chains (good for
-// Xilinx/Intel LUTs + carry logic). No multipliers or dividers.
+//  alu.v
+//  ARM7TDMI 32-bit ALU, combinational (DDI 0029E 4.5, Table 4-3; Thumb format 4
+//  reuses it). op_b is the barrel-shifter output; logical ops take C from
+//  shifter_carry and leave V to the CPSR logic (v=0 here).
 // =============================================================================
 
 module alu (
@@ -50,7 +25,6 @@ module alu (
     reg        is_arithmetic;
 
     always @* begin
-        // Default values (safe for synthesis)
         result         = 32'b0;
         n              = 1'b0;
         z              = 1'b0;
@@ -129,23 +103,18 @@ module alu (
             default: result = 32'b0; // unreachable in normal operation
         endcase
 
-        // Perform addition only for arithmetic ops (FPGA carry-chain friendly)
+        // One shared adder: SUB/RSB/SBC/RSC/CMP are a + ~b + cin
         if (is_arithmetic) begin
             {c, result} = effective_a + effective_b + adder_cin;
         end
 
-        // Common flag logic (Section 4.5.1)
         n = result[31];
         z = (result == 32'b0);
 
-        // V flag (signed overflow) only for arithmetic ops
-        // Formula works for all unified-add cases (including ADC/SBC and cin):
-        // V = (effective_a[31] == effective_b[31]) && (result[31] != effective_a[31])
+        // Signed overflow on the effective (possibly inverted) operands
         if (is_arithmetic) begin
             v = (effective_a[31] == effective_b[31]) && (result[31] != effective_a[31]);
         end
-        // For logical ops: V is unchanged by ALU (control logic in CPSR update
-        // will preserve old V). We drive v=0 here as a safe default.
     end
 
 endmodule

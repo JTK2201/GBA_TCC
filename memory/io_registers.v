@@ -1,52 +1,14 @@
 // =============================================================================
 //  io_registers.v
-//  GBA memory-mapped IO register file for 0x04000000-0x040003FF, plus the
-//  mirrored internal-memory-control word at 0x04000800.
+//  GBA IO register file: 0x04000000-0x040003FF plus the internal-memory-control
+//  word at 0x04000800 (mirrored every 64 KiB).
 //
-//  The CPU/DMA port is byte addressed and 32 bits wide. Register storage uses
-//  16-bit `regs[hw_idx]` entries; named DMA, PPU, interrupt, serial, and sound
-//  outputs are combinational views of those entries. Reads are registered with
-//  one cycle of latency, matching the other local bus regions. Unimplemented
-//  and write-only fields return the retained CPU opcode supplied on open_bus_i.
-//
-//  The register set follows CowBite section 10 / gba.h. These categories need
-//  special semantics:
-//
-//    1.  Read-only, hardware-driven:
-//          VCOUNT (0x006), KEY (0x130).
-//        Writes ignored, reads return the corresponding `_i` input.
-//
-//    2.  Mixed read-only / read-write:
-//          DISPSTAT bits 0-2  → vblank/hblank/vcount-match status (RO).
-//          SOUNDCNT_X bits 0-3 → DMG sound channel play status (RO).
-//        Writes affect the writable bits; reads splice in hardware bits.
-//
-//    3.  IF — write-1-to-clear:
-//          Hardware pulses on `irq_request_i` set bits; CPU writes with bit=1
-//          clear them. Hardware-set takes priority on a same-cycle collision.
-//
-//    4.  Sound 0x060-0x0A7: owned by gba_apu, which snoops writes; reads of
-//        0x060-0x09F come from `sound_rdata_i` (masked here). FIFO_A / FIFO_B:
-//          Write-only, no storage — drive `fifo_*_we_o` + `fifo_*_data_o`
-//          strobes for the sound DMA path to consume.
-//
-//    5.  Misalignment:
-//          Halfword (size=01) requires addr[0]=0; word (size=10) requires
-//          addr[1:0]=00. Misalign sets `misalign_fault` and gates `we`.
-//
-//    6.  Affine reference reload:
-//          A write to either half of BG2X/BG2Y/BG3X/BG3Y emits a one-cycle
-//          `write_aff_*_o` pulse so the PPU reloads its internal reference.
-//
-//    7.  System control:
-//          POSTFLG/HALTCNT accept only BIOS-originated activity. POSTFLG is
-//          sticky to reset; HALTCNT emits a write strobe. The internal-memory
-//          control word at offset 0x800 has its documented 64 KiB mirrors.
-//
-//    8.  Timers and DMA completion:
-//          TM0-TM3 storage lives in `gba_timers`; live count/control inputs are
-//          spliced into reads. DMA_END pulses clear the corresponding CNT_H
-//          enable bit without synthesizing an external bus write.
+//  Byte-addressed 32-bit CPU/DMA port; storage is 16-bit regs[hw_idx]. Reads
+//  are registered (1-clk latency, like the other local regions). Write-only and
+//  unimplemented fields read the retained CPU opcode (open_bus_i). Misaligned
+//  accesses go to the aligned register; misalign_fault is informational only.
+//  Special cases (RO splices, IF W1C, sound/FIFO, POSTFLG/HALTCNT, timers,
+//  DMA_END clears): see memory/README.md.
 // =============================================================================
 
 `timescale 1ns / 1ps
@@ -316,8 +278,7 @@ module io_registers (
     wire [1:0] byte_lane = addr[1:0];
 
     wire misalign_comb = (((size == 2'b01) && addr[0]) || ((size == 2'b10) && |addr[1:0])) && (we||rden);
-    // Misaligned accesses go to the aligned register (the GBA ignores the low
-    // address bits); they must not stall (mGBA suite, jsmolka arm.gba).
+    // Misaligned accesses hit the aligned register and must never stall.
     assign ready = 1'b1;
 
     reg [3:0] byteena;
@@ -355,10 +316,7 @@ module io_registers (
     wire writes_internal_control = we &&
                                    (addr[15:2] == 14'h0200);
 
-    // -------------------------------------------------------------------------
-    //  Per-halfword write/clear masks ("which bytes are being written this
-    //  cycle to the lower / upper halfword of the targeted word?")
-    // -------------------------------------------------------------------------
+    // Byte masks written this cycle into the low / high halfword of the word
     wire we_lo_b0 = write_en & byteena[0];
     wire we_lo_b1 = write_en & byteena[1];
     wire we_hi_b0 = write_en & byteena[2];
@@ -366,14 +324,10 @@ module io_registers (
 
     // -------------------------------------------------------------------------
     //  Serial: Normal-mode transfers with the internal clock
-    //  With no link partner only the internal-clock Normal mode completes: a
-    //  SIOCNT write setting START (bit 7) with bit 0 = 1 runs 8 or 32 bits
-    //  (bit 12) at 64 or 8 cycles per bit (bit 1 = 256 KHz / 2 MHz), then
-    //  clears START and, if bit 14 is set, requests the serial IRQ, 6 cycles
-    //  after the last bit (fixed latency measured against the mGBA suite's
-    //  hardware SIO timing table, whose IRQ path the timer tests match). Data
-    //  registers are left as written. Other modes wait forever, as on
-    //  hardware without a cable.
+    //  No link partner: only internal-clock Normal mode completes. START (b7)
+    //  with b0=1 runs 8/32 bits (b12) at 64/8 clk per bit (b1), then clears
+    //  START and raises the SIO IRQ (b14) 6 clk after the last bit (mGBA SIO
+    //  timing table). Data regs keep the written value; other modes never end.
     // -------------------------------------------------------------------------
     wire [15:0] sio_cnt_new = {we_lo_b1 ? wdata_shifted[15:8] : regs[HW_SCCNT_L][15:8],
                                wdata_shifted[7:0]};

@@ -25,15 +25,9 @@ module lcd_writer_dbuf #(
     input  wire        frame_start,
     output wire        frame_dropped  // high while the current source frame is being skipped
 );
-    // Two whole source frames (2*COLS*ROWS RGB565 words, M10K) for a TRANSPOSING 2x2 upscaler.
-    // The ILI9488 refreshes along its native 480 lines of 320 pixels; in landscape those lines
-    // are source COLUMNS. Streaming in native order (MADCTL MV=0, window 320 cols x 480 pages)
-    // keeps the panel write parallel to its scan, so no diagonal tear - but the first native line
-    // needs every source row, hence a full frame. Two frames let the PPU fill one while the other
-    // streams, so a streamed frame is never mixed with the next one.
-    //
-    // Output order (native panel order): for each source column x (twice, horizontal 2x), for
-    // each source row y (twice, vertical 2x) -> pixel(x, y). COLS*ROWS*4 pixels per frame.
+    // Double frame buffer (2*COLS*ROWS RGB565, M10K) feeding a TRANSPOSING 2x2 upscaler: the
+    // panel's native lines are source columns, so streaming in native order (MADCTL MV=0) needs a
+    // whole frame but never tears diagonally. Output: for each column x (x2), each row y (x2).
     //
     // Clock crossing is frame-granular. Writer -> reader: `latest` (index of the newest complete
     // buffer) is updated one clk_W before `pub_tog` toggles, so by the time the reader sees the

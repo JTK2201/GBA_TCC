@@ -200,15 +200,10 @@ module ppu (
     wire        compositor_valid;
     wire [14:0] compositor_pixel;
 
-    // Green Swap exchanges only the green fields of each adjacent final-pixel
-    // pair. The compositor produces one pixel every four clocks, so lines that
-    // begin with Green Swap enabled retain the first pixel until its partner is
-    // available. The existing renderer presents that pixel ten clocks after
-    // the hardware merge phase (which begins eight clocks before `tick == 0`).
-    // Delay the register qualifier so mid-line writes apply to the pair at
-    // the hardware merge stage. Its value is already known at the even pixel,
-    // four clocks before the odd pixel; start buffering there if necessary.
-    // Keep buffering through the line tail once started, preserving all pixels.
+    // Green Swap swaps the green fields of each adjacent pixel pair (one pixel
+    // per 4 clk): hold the even pixel for its partner. The renderer emits ten
+    // clocks after the hardware merge (8 clk before tick 0), so the register
+    // qualifier is delayed to match; once buffering starts it runs to line end.
     reg         green_swap_line;
     reg         green_swap_expect_odd;
     reg [14:0]  green_swap_even_pixel;

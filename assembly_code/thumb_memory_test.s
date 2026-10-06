@@ -1,26 +1,13 @@
 @ ==============================================================================
 @ thumb_memory_test.s - Thumb-mode load/store diagnostic for gba_rev0
 @
-@ Companion to memory_system_test.s (which covers ARM-mode load/store). This one
-@ boots in ARM, BX-es into Thumb, and self-checks every Thumb load/store format
-@ against IWRAM (0x03000000, clean 32-bit native port) so a failure isolates to
-@ the Thumb decoder rather than to a narrow-port memory. One final phase touches
-@ SDRAM-backed EWRAM as a cross-region sanity check.
-@
-@ Thumb load/store formats covered (ARM DDI 0029E, §5):
-@   Format 6  PC-relative load  -> exercised implicitly by every `LDR Rd,=const`
-@   Format 7  reg offset, word/byte           (phase 3)
-@   Format 8  reg offset, halfword + SIGNED    (phase 4)  <- LDRSB/LDRSH live ONLY here
-@   Format 9  imm offset, word/byte            (phase 1)
-@   Format 10 imm offset, halfword             (phase 2)
-@   Format 11 SP-relative load/store           (phase 5)
-@   Format 14 PUSH / POP                       (phase 5)
-@   Format 15 STMIA / LDMIA with writeback     (phase 6)
-@
-@ Failure reporting (all low regs, visible in sim / SignalTap):
-@   R7 = phase number          R2 = observed value
-@   R0 = 0xPC fail code        R1 = expected value
-@        (P = phase, C = check)
+@ Thumb companion to memory_system_test.s: boots in ARM, BX into Thumb, self-checks every
+@ Thumb load/store format against IWRAM (clean 32-bit port, so failures point at the
+@ Thumb decoder, not a narrow port); phase 7 adds one SDRAM-backed EWRAM check.
+@ Formats by phase: 9 (imm word/byte) 1, 10 (imm half) 2, 7 (reg word/byte) 3,
+@ 8 (reg half + signed; the only LDRSB/LDRSH) 4, 11 (SP-rel) + 14 (PUSH/POP) 5,
+@ 15 (STMIA/LDMIA!) 6; format 6 (PC-relative) is hit by every `LDR Rd,=const`.
+@ Failure: R7 = phase, R0 = 0xPC (P phase, C check), R2 = observed, R1 = expected.
 @ R7 is reserved as the phase number, so no register list (PUSH/POP/LDM/STM)
 @ includes R7. R6 holds the IWRAM base 0x03000000 for the whole run.
 @ ==============================================================================

@@ -1,45 +1,18 @@
 // =============================================================================
 //  gamepak_rom.v
-//  Read-only 128 KiB Game Pak ROM for the on-chip hw-test image path.
+//  128 KiB read-only Game Pak (16-bit storage, low 17 address bits; WS0-2
+//  mirror it) with GBATEK WAITCNT timing: N/S waitstates per mirror, one base
+//  cycle + waits per 16-bit transfer, words = two halves, N at every 128 KiB
+//  boundary and at the first Game Pak beat of each DMA ownership. Optional
+//  8-halfword opcode prefetch (WAITCNT bit 14). Details: memory/README.md.
 //
-//  The host address is byte addressed. Storage is 16 bits wide, matching the
-//  GBA cartridge data bus, and the low 17 address bits select the 128 KiB
-//  image. The WS0/WS1/WS2 mirrors therefore read the same stored image.
-//
-//  GBATEK timing implemented here:
-//    * WAITCNT first access:  4, 3, 2, or 8 waitstates.
-//    * WAITCNT second access: WS0=2/1, WS1=4/1, WS2=8/1 waitstates.
-//    * Each 16-bit transfer takes one base cycle plus its waitstates.
-//    * A 32-bit transfer is two 16-bit transfers; its second half is normally
-//      sequential. A DMA whose first ROM word starts exactly on a 128 KiB
-//      boundary has a second N-timed half, as observed by hw-test.
-//    * The first transfer at every 128 KiB boundary is non-sequential.
-//    * The first Game Pak transfer within each DMA ownership is
-//      non-sequential, even if earlier beats of that DMA used another region.
-//    * DMA includes its bus base cycle locally because DMA consumes `ready`
-//      directly; CPU accesses receive that base cycle from registered nWAIT.
-//
-//  Reads and writes both receive Game Pak bus timing. Writes never modify the
-//  ROM contents, but they still hold `ready` low for the documented access
-//  length. `request_toggle` changes once for every selected-master bus beat so
-//  identical consecutive accesses remain distinguishable.
-//
-//  `ready` follows the project's local-memory convention. It is low as soon as
-//  a new selected request is visible and rises after the required wait edges
-//  and, for reads, the synchronous ROM access has completed. The top-level
-//  registered nWAIT adds the documented base cycle. Keep the request payload
-//  stable while ready is low.
-//
-//  `seq` must describe the selected bus master. CPU SEQ alone is insufficient
-//  during DMA ownership. WAITCNT bit 14 enables an eight-halfword opcode
-//  prefetch queue. It fills with sequential Game Pak cycles while the last
-//  accepted CPU opcode came from ROM and the foreground bus is free; queued
-//  opcode hits use zero waitstates. Foreground CPU or DMA traffic owns the
-//  single M10K port and updates the internal mask-ROM halfword counter.
-//
-//  TIMING_ONLY = 1 drops the M10K: only `ready` is meaningful (`rdata` is
-//  zero). The SDRAM-backed Game Pak build uses it to time accesses whose data
-//  comes from SDRAM; the bus waits for whichever of the two finishes later.
+//  ready: low as soon as a new selected request is visible, high after the wait
+//  edges (+ ROM read). Hold the request payload stable while ready is low. CPU
+//  gets the base cycle from the top's registered nWAIT; DMA (which consumes
+//  ready directly) gets it counted here. Writes are timed but ignored.
+//  seq must describe the selected master (CPU SEQ alone is wrong under DMA);
+//  request_toggle changes per bus beat so identical beats stay distinct.
+//  TIMING_ONLY=1: no M10K, only ready is meaningful (SDRAM-backed Game Pak).
 // =============================================================================
 
 `timescale 1ns / 1ps

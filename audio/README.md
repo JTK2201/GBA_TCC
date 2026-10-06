@@ -95,7 +95,7 @@ destination, ignoring CNT_L, the transfer-type bit and the destination control.
   not repeat (checked by `+CHECK_SOUND_FIFO`).
 - The fast-boot simulation BIOS does not program SOUNDBIAS; the real BIOS used
   on the board sets 0x200.
-- Board output not yet verified.
+- Board line-out verified working 2026-10-05 (SW[4:3] headphone volume).
 
 ## Verification
 

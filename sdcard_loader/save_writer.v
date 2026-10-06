@@ -1,46 +1,18 @@
 // =============================================================================
 //  save_writer.v
-//  Commits the emulated cartridge save (Cart RAM in SDRAM) to the microSD
-//  save region that rom_loader restored it from. Card layout and header
-//  format are described in rom_loader.v.
+//  Commits Cart RAM (in SDRAM) back to the card's save region. clk = clock_n.
 //
-//  When: `save_change` (a toggle from cart_flash) marks the save dirty; a
-//  commit starts once no change has been seen for QUIET_CYCLES, or on a rising
-//  edge of `commit_req` (a board switch; commits even when clean).
-//
-//  What: the raw .sav image -- SRAM as byte pairs from each halfword, flash as
-//  one byte per {tag, data} halfword, translated through cart_flash's
-//  generation counter (tag == gen ? data : 0xFF) -- is written with CMD25 into
-//  the data sectors of the slot not holding the newest save; then that slot's
-//  header (with seq + 1 and the data sum) with CMD24. Header last means a cut
-//  mid-write leaves the previous save as the newest valid one.
-//
-//  Consistency: the game keeps running during a dump. A save change seen
-//  while the data is being read marks the snapshot torn; its header is not
-//  written, the save stays dirty, and the next quiet period retries.
-//
-//  SDRAM access: one halfword read at a time through the shared host port, in
-//  idle slots only. `mem_want` is raised one edge before a read may start and
-//  blocks new prefetch fills; the read starts on an edge with no foreground
-//  request and no fill on the port (`port_free`), owns the port (`mem_own`)
-//  until `mem_busy` falls, and a foreground request arriving meanwhile waits
-//  on the parent's busy_fg, as for a prefetch fill. A started beat is never
-//  withdrawn.
-//
-//  Starvation: code looping in Game Pak ROM without prefetch keeps a
-//  foreground request on the port every cycle. After STARVE edges the writer
-//  takes the port by force, in two steps. `mem_claim` (one edge, on an edge
-//  where `force_ok`: no beat in flight, no DMA, no fill) holds the port idle,
-//  so the access that completed at that edge is sampled by the CPU before
-//  any new beat can start (the wrapper re-latches size/lane/sign at a beat
-//  start, which would reformat that read's data); a new foreground request
-//  waits on busy_fg. The next edge starts the writer's beat. A foreground
-//  access that had not been accepted yet simply runs again afterwards.
-//
-//  Errors: any card error (or a write the loader's guard refuses) sets
-//  `error` and stops further commits until reset; the game is unaffected.
-//
-//  Clock: `clk` = clock_n, like rom_loader and the SDRAM host port.
+//  When: QUIET_CYCLES after the last save_change toggle, or a commit_req edge.
+//  What: raw .sav (SRAM byte pairs; flash bytes via tag == gen ? data : 0xFF)
+//  with CMD25 into the slot NOT holding the newest save, then its header
+//  (seq+1, data sum) with CMD24: header last = power-cut safe. A change seen
+//  during the data phase marks the snapshot torn: no header, retry later.
+//  SDRAM: one halfword at a time in idle slots (mem_want blocks new prefetch
+//  fills one edge ahead; mem_own until mem_busy falls; never withdrawn).
+//  Starved after STARVE edges: one forced idle edge (mem_claim, only when
+//  force_ok) so the just-completed access is sampled before a new beat start
+//  re-latches the wrapper's size/lane/sign, then the writer's beat.
+//  Errors stop further commits until reset; the game is unaffected.
 // =============================================================================
 
 `timescale 1ns / 1ps

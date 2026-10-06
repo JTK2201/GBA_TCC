@@ -1,48 +1,17 @@
 // =============================================================================
 //  cart_flash.v
-//  Cart RAM (0x0E000000) front end: plain SRAM passthrough, or a 128 KiB
-//  FLASH1M chip (Macronix MX29L010 command set) emulated on SDRAM.
+//  Cart RAM (0x0E000000) front end: SRAM passthrough (flash_en=0, addr[17:16]
+//  zeroed to keep the 64 KiB mirror) or FLASH1M (MX29L010 command set) on SDRAM.
 //
-//  flash_en = 0 (SRAM): every signal passes through unchanged, except that
-//  addr[17:16] is zeroed so the 64 KiB window keeps mirroring in the wrapper's
-//  17-bit Cart RAM index (sdram_controller_top mapped_addr).
-//
-//  flash_en = 1 (FLASH1M): each flash byte occupies one SDRAM halfword
-//  {tag, data} at index {bank, addr[15:0]}. A sector's contents are valid only
-//  while their tag equals that sector's generation counter `gen`; anything else
-//  reads as erased (0xFF). Erasing a sector (or the chip) is therefore just a
-//  counter increment: no SDRAM traffic and no CPU/DMA stall, so the shared
-//  nWAIT / mem_ready paths are untouched. Programming writes {gen, data}.
-//  Counters start at 1 and skip 0, so the loader's zero fill (tag 0) never
-//  matches: the chip starts blank. Limit: a byte programmed exactly 255 erases
-//  of its sector ago, and never reprogrammed since, would read back instead of
-//  0xFF. Games that program whole sectors (e.g. Pokemon) are unaffected.
-//
-//  Commands (byte writes; 5555/2AAA are flash byte addresses):
-//    AA@5555 55@2AAA 90@5555      ID mode: bytes 0/1 read MAKER_ID/DEVICE_ID
-//    AA@5555 55@2AAA F0@5555, or F0 alone    leave ID mode / cancel
-//    AA@5555 55@2AAA 80@5555 AA@5555 55@2AAA 10@5555   chip erase
-//    AA@5555 55@2AAA 80@5555 AA@5555 55@2AAA 30@sector sector erase (4 KiB)
-//    AA@5555 55@2AAA A0@5555, then data@addr            program one byte
-//    AA@5555 55@2AAA B0@5555, then bank@0000            select 64 KiB bank
-//  Every other write is swallowed: it reaches the wrapper as a read of the
-//  same location, so the host handshake is unchanged and SDRAM is not altered.
-//
-//  Timing: the command state advances on `clock` edges where the current bus
-//  cycle is accepted (`cycle_done`), the same condition that advances the CPU
-//  or DMA to its next cycle. The program/swallow decision for a cycle is made
-//  from state settled at the previous acceptance, and the wrapper samples on
-//  the following inverse-clock edge, when bus and state have both moved on.
-//
-//  Reads: the 8-bit cartridge bus repeats the byte across the access width
-//  (halfword 0xBBBB, word 0xBBBBBBBB); byte and halfword loads are zero- or
-//  sign-extended, as the SDRAM wrapper returns them.
-//
-//  Save writer support (code/sdcard_loader/save_writer.v): `gen_out` reads
-//  the generation counter of sector `gen_sel`, so a dump can translate
-//  {tag, data} back to raw flash bytes; `save_change` toggles on every
-//  accepted store that changes the save contents (an SRAM write, a flash
-//  program, a sector or chip erase -- erases touch no SDRAM).
+//  Flash storage: one SDRAM halfword {tag, data} per byte at {bank, addr}. A
+//  byte is valid only while tag == its sector's generation counter, else reads
+//  0xFF, so erase = counter increment (no SDRAM traffic, no stall). Counters
+//  skip 0 so the loader's zero fill reads blank. Limit: a byte untouched for
+//  exactly 255 erases of its sector reads back stale.
+//  Non-program writes are turned into reads (handshake unchanged, SDRAM
+//  untouched). Command state advances on cycle_done edges of `clock`; the
+//  wrapper samples on the next inverse-clock edge. Command table: README.md.
+//  gen_out/gen_sel and save_change serve save_writer.v.
 // =============================================================================
 
 module cart_flash #(

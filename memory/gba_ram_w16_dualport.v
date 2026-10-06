@@ -4,8 +4,8 @@
 //
 //  Port A accepts byte-addressed 8/16/32-bit CPU or DMA accesses. A 32-bit
 //  access uses two halfword beats and holds the active beat if its request is
-//  temporarily removed by the VRAM arbiter. `ready` is low for the first word
-//  beat and for misaligned halfword/word requests.
+//  temporarily removed by the VRAM arbiter. `ready` is low only for the first
+//  word beat (misaligned accesses go to the aligned address, never stall).
 //
 //  Port B is an independent read-only, halfword-indexed PPU port. Both ports
 //  are synchronous to `clk` and have one RAM read cycle of latency.

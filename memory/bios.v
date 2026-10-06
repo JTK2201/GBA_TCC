@@ -1,17 +1,12 @@
 // =============================================================================
 //  bios.v
-//  GBA System ROM (BIOS) — 16 KB, 32-bit port, read-only.
+//  GBA BIOS ROM, 16 KiB at 0x00000000, 32-bit port, read-only, 1-clk read.
+//  Init file comes from the top's BIOS_INIT_FILE.
 //
-//  Memory map: 0x00000000 - 0x00003FFF.
-//  The current bring-up top uses this as the CPU boot ROM and initializes it
-//  from the top-level `BIOS_INIT_FILE` parameter.
-//
-//  Read-only M10K-backed storage with byte/halfword/word read formatting,
-//  optional sign extension, and combinational alignment-ready reporting.
-//  Misalignment is reported on the registered read qualifier path. While the
-//  CPU is executing inside BIOS, successful opcode fetches update a protected
-//  opcode latch. Data-side or DMA reads made after execution leaves BIOS expose
-//  that retained opcode rather than unrestricted ROM contents.
+//  BIOS read protection: opcode fetches while executing in BIOS update a
+//  latch; data/DMA reads made after execution left BIOS return that last
+//  fetched opcode instead of ROM contents.
+//  ready drops on a misaligned access (combinational).
 // =============================================================================
 
 `timescale 1ns / 1ps
@@ -54,14 +49,7 @@ module bios #(
     wire misalign_comb = (((size == SIZE_HALF) && addr[0]) || ((size == SIZE_WORD) && |addr[1:0])) && (rden);
     assign ready = ~misalign_comb;
 
-    // =========================================================================
-    //  M10K-INFERABLE MEMORY BLOCK
-    //
-    //  Storage + synchronous read register live in a SINGLE always block.
-    //  Byte-enable writes use a generate loop over 8-bit lanes — this is the
-    //  Quartus-recognized byte-enable template that maps to native M10K
-    //  byte-enable hardware.
-    // =========================================================================
+    // Storage: altsyncram wrapper (1-clk read)
 
 	wire [31:0] read_data;
 
@@ -79,10 +67,7 @@ module bios #(
         .q       (read_data)
     );
 
-    // =========================================================================
-    //  Post-RAM pipeline stage: size selection + sign extension
-    //  These signals are pipelined one cycle so they line up with mem_q.
-    // =========================================================================
+    // Access attributes delayed one clk to line up with the M10K read data
     reg [1:0] size_q = 2'b0;
     reg [1:0] byte_lane_q = 2'b0;
     reg       sign_extend_q = 0;
@@ -120,7 +105,6 @@ module bios #(
     reg [31:0] rdata_next = 0;
 
     always @(*) begin
-        // Byte select
         case (byte_lane_q)
             2'b00: byte_sel = visible_data[ 7: 0];
             2'b01: byte_sel = visible_data[15: 8];
@@ -128,11 +112,9 @@ module bios #(
             2'b11: byte_sel = visible_data[31:24];
         endcase
 
-        // Halfword select
         half_sel = byte_lane_q[1] ? visible_data[31:16]
                                   : visible_data[15:0];
 
-        // Final mux
         case (size_q)
             SIZE_BYTE: rdata_next = sign_extend_q ? {{24{byte_sel[7]}},  byte_sel} : {24'h0, byte_sel};
             SIZE_HALF: rdata_next = sign_extend_q ? {{16{half_sel[15]}}, half_sel} : {16'h0, half_sel};
@@ -141,9 +123,7 @@ module bios #(
         endcase
     end
 
-    // -------------------------------------------------------------------------
-    //  Output register (this one CAN have a reset — it's outside the RAM)
-    // -------------------------------------------------------------------------
+    // Combinational output: no extra register beyond the M10K read
     assign rdata          = rdata_next;
     assign misalign_fault = misalign_q;
 

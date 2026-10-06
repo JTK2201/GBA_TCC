@@ -306,6 +306,24 @@ existing path is unchanged while no commit runs (`sv_want`/`sv_claim`/`sv_own` a
   `dd skip=2048` dump; `gba_to_sdcard.py` prints the matching `dd` command.
 - The `.sav` format is the standard raw image (mGBA / NanoBoyAdvance).
 
+## Design notes (moved from source comments)
+
+- **Byte order** (`rom_loader.v`): the first byte of each pair is the low half of
+  the halfword, exactly as in `assembly_code/gba_to_mif.py`. A swap raises no
+  error anywhere, so `tb_rom_loader.v` pins it.
+- **SDRAM write handshake** (`rom_loader.v`): `sdram_wr_en` stays high between
+  halfwords, because the wrapper computes `busy = access && ...` and dropping
+  `wr_en` makes `busy` fall spuriously. The address change is what launches the
+  next beat. `sdram_busy` is sampled only from the cycle after the request.
+- **FLASH1M blank fill**: when "FLASH1M_V" is found and the checksum passes, the
+  loader zero-fills the 128 Ki-halfword tag region of Cart RAM. Tag 0 never
+  matches a generation counter, so the emulated chip starts blank.
+- **Failure policy**: any ROM-path failure stops with `loader_error` plus a code
+  and never asserts `loader_done`. It must be impossible to release the CPU into
+  stale SDRAM.
+- **Structure** (`sd_spi_ctrl.v`): init, block read and block write are one FSM,
+  because splitting them would only add handshakes around the shared PHY.
+
 ## Testbenches
 
 Save tests: `tb_save_roundtrip.v` (in `run_sdcard_loader.sh`, 6 cases) runs `rom_loader` +

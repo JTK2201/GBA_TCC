@@ -1,43 +1,25 @@
 // =============================================================================
 //  gba_rev0.v
-//  DE1-SoC synthesis top for the ARM7TDMI/GBA bring-up system.
+//  DE1-SoC synthesis top for the GBA (ARM7TDMI) system.
 //
-//  Active system paths:
 //      ARM7TDMI + DMA0..3 -> bus_arbiter -> bus_controller -> memory regions
-//      IO registers + timers -> IF/IE/IME, DMA control, WAITCNT, and HALTCNT
-//      IO register controls -> PPU -> VRAM/OAM/palette fetch ports
-//      DE1-SoC KEY[1:3] -> synchronized GBA KEYINPUT A/B/Start bits
-//      GPIO_1[35:32] -> debounced GBA KEYINPUT Up/Left/Right/Down bits
-//      timers + DMA1/DMA2 sound FIFO mode -> gba_apu -> audio_codec -> WM8731
-//          line out (AUD_XCK = clock_cpu as the codec MCLK, I2S, I2C config)
+//      IO registers + timers -> IF/IE/IME, DMA control, WAITCNT, HALTCNT
+//      PPU -> VRAM/OAM/palette fetch ports -> lcd_top (ILI9488 on GPIO_0)
+//      KEY[1:3] -> A/B/Start; GPIO_1[35:32] -> debounced D-pad
+//      timers + DMA1/2 sound FIFO -> gba_apu -> audio_codec -> WM8731
+//      microSD (GPIO_1[3:0]) -> rom_loader / save_writer -> SDRAM
 //
-//  The CPU, DMA engines, and PPU use the 16.78 MHz PLL `clock_cpu` output. Local
-//  memories, the IO register file, and the SDRAM host wrapper use the dedicated
-//  inverse output, `clock_cpu_n`, for the synchronous-read timing convention.
-//  PPU-RAM ready is sampled for DMA so an inverse-edge collision wait remains
-//  visible at the next DMA state-machine edge. Registered CPU `nWAIT`
-//  additionally accounts for DMA pending/active ownership and HALT state.
+//  Clocks: CPU, DMA and PPU on clock_cpu (16.78 MHz); local memories, IO
+//  registers and the SDRAM host wrapper on clock_cpu_n (synchronous-read
+//  convention: request on the CPU edge, data by the next one). SDRAM core on
+//  clock_sdram (67.1 MHz). CPU stalls through registered nWAIT, which also
+//  covers DMA ownership and HALT. PPU-RAM ready is sampled for DMA so an
+//  inverse-edge collision wait is still visible at the next DMA edge.
 //
-//  The bus preserves the last accepted CPU opcode for GBA open-bus reads and
-//  BIOS protection. DMA breaks the CPU sequential stream, so the first accepted
-//  CPU cycle after DMA is exposed as non-sequential. A BIOS-qualified HALTCNT
-//  write stops the gated core clock; DMA-originated HALT retains the parked CPU
-//  bus cycle for two extra inverse-clock recovery edges after wake.
-//
-//  The PPU drives DISPSTAT/VCOUNT state, video IRQ requests, and VBlank/HBlank
-//  DMA start events. Its rendered pixel and blanking outputs are not yet routed
-//  to the board VGA pins.
-//
-//  The default build keeps EWRAM, writable PAK ROM, and Cart RAM in SDRAM.
-//  `USE_ONCHIP_GAMEPAK` selects the M10K-backed, WAITCNT-timed ROM used by the
-//  exact-top hw-test harness. Access size, SEQ, and sign-extension controls come
-//  from the currently selected CPU or DMA master.
-//
-//  `USE_SDCARD_LOADER` (with USE_ONCHIP_GAMEPAK = 0) adds the boot-time
-//  microSD ROM loader (code/sdcard_loader/, CatalexV1.0 SPI module on
-//  GPIO_1[3:0]). It owns the SDRAM host port while `loader_active` and holds
-//  the CPU, timers, IO registers, and PPU in reset through `sys_nrst` until the
-//  whole ROM is in SDRAM. See code/sdcard_loader/README.md.
+//  The bus keeps the last accepted CPU opcode (open bus, BIOS protection); the
+//  first CPU cycle after DMA is non-sequential. EWRAM, Game Pak ROM and Cart
+//  RAM live in SDRAM unless USE_ONCHIP_GAMEPAK selects the M10K hw-test ROM.
+//  Long-form notes: code/README.md and AGENTS.md.
 // =============================================================================
 
 module gba_rev0(
@@ -107,13 +89,9 @@ module gba_rev0(
 	inout 		    [35:0]		GPIO_1
 );
 
-// The default profile preserves the existing synthetic-BIOS and writable
-// SDRAM-backed PAK regression. Authentic cartridge builds override all three
-// parameters with the retail BIOS MIF, one converted .gba MIF, and enable=1.
-//
-// Converted hw-test Game Pak images live in code/hw-test/mif/ (gitignored).
-// Only one MIF is baked into the M10K per bitstream, so select a test by
-// pointing GAMEPAK_INIT_FILE at one of these localparams and recompiling.
+// Default build: retail BIOS MIF + SD-card loader (ROM from the card into SDRAM).
+// On-chip hw-test builds set USE_ONCHIP_GAMEPAK=1 and pick ONE image below
+// (code/hw-test/mif/, gitignored) for GAMEPAK_INIT_FILE, then recompile.
 localparam MIF_128KB_BOUNDARY   = "code/hw-test/mif/128kb-boundary.mif";
 localparam MIF_BGPD             = "code/hw-test/mif/bgpd.mif";
 localparam MIF_BGX              = "code/hw-test/mif/bgx.mif";
@@ -135,10 +113,9 @@ localparam MIF_VRAM_MIRROR      = "code/hw-test/mif/vram-mirror.mif";
 parameter BIOS_INIT_FILE = "code/hw-test/mif/GBA_bios.mif";
 parameter GAMEPAK_INIT_FILE = MIF_VRAM_MIRROR;  // <-- select hw-test here
 parameter USE_ONCHIP_GAMEPAK = 1'b0;
-// Boot-time microSD ROM loader. It fills the SDRAM-backed PAK, so it is built
-// only when USE_ONCHIP_GAMEPAK = 0. Off by default: without a card it would
-// hold the CPU in reset, so SDRAM-PAK builds and regressions that run without
-// a card keep it off. An SD build sets USE_ONCHIP_GAMEPAK = 0 and this = 1.
+// Boot-time microSD ROM loader (only with USE_ONCHIP_GAMEPAK = 0). On by
+// default; without a card it holds the CPU in reset, so card-less SDRAM-PAK
+// simulations override it to 0.
 parameter USE_SDCARD_LOADER = 1'b1;
 localparam SDCARD_LOADER_EN = USE_SDCARD_LOADER && !USE_ONCHIP_GAMEPAK;
 // Cart RAM is plain SRAM unless the loaded ROM carries the "FLASH1M_V" library
@@ -173,10 +150,6 @@ reg test_clk = 0;
 
 wire clock = clock_cpu;
 wire clock_n = clock_cpu_n;
-//assign clock = CLOCK_50;
-//assign clock_n = !CLOCK_50;
-//wire clock = clock_cpu;
-//wire clock_n = !clock_cpu;
 
 wire nrst;
 
@@ -851,12 +824,9 @@ sdram_controller_top sdram_controller(
     .sign_extend (loader_active || pf_fill_own || sv_own ? 1'b0 : sign_extend),
     .sram_wait  (wscnt_reg[1:0]),
     .dma_access (!loader_active && !pf_fill_own && !sv_own && (|dma_active)),
-    // A Game Pak read whose SDRAM part is done while the WAITCNT model still
-    // needs 2+ edges: no new beat can start for at least 8 SDRAM clocks (DMA,
-    // which takes `ready` directly, 4 clocks sooner than the CPU), enough for
-    // a refresh, so it no longer lands on a later access. Not with WAITCNT
-    // prefetch on: there such a refresh closes the row that the zero-slack
-    // prefetch fills need next (mGBA Timing 1284 vs 1299 with it allowed).
+    // Refresh window: Game Pak read done in SDRAM while WAITCNT still needs 2+
+    // edges (>= 8 SDRAM clk idle; DMA 4 sooner). Disabled with prefetch on: the
+    // refresh would close the row the zero-slack fills need (code/README.md).
     .refresh_ok (!loader_active && !pf_fill_own && !sv_own && !sv_claim && sdram_fg_rd && rden_pakrom &&
                  !busy && (pak_wait_left >= 5'd2) && !wscnt_reg[14]),
 
@@ -1040,18 +1010,7 @@ generate
     end
 endgenerate
 
-//ewram ewram (
-//    .clk	(clock_n),
-//    .addr	(addr_bus),           // 256 KB byte address
-//    .wdata	(data_bus),
-//    .rdata	(data_ewram),
-//    .we		(we_ewram),
-//    .rden	(rden_ewram),
-//    .size	(MAS),           // 0=byte, 1=halfword
-//    .sign_extend (sign_extend),
-//    .ready	(),
-//    .misalign_fault	()
-//);
+// EWRAM is in SDRAM; the legacy on-chip memory/ewram.v is not instantiated.
 
 iwram iwram (
     .clk	(clock_n),
@@ -1403,10 +1362,9 @@ ppu ppu (
 
 // ---------------------------------------------------------------------------
 // ILI9488 LCD display adapter (passive tap on the composed PPU output).
-// This only consumes the previously-open output_valid/output_pixel/output_vblank;
-// it adds NO load on GBA VRAM arbitration, DMA ownership, mem_ready, or nWAIT, so
-// GBA behaviour (and the hw-test ROMs) is unchanged. Producer side on clock_cpu
-// (17 MHz), 8080 write side on the unshifted clock_sdram (68 MHz) PLL output.
+// Consumes only output_valid/output_pixel/output_vblank: NO load on VRAM
+// arbitration, DMA ownership, mem_ready or nWAIT. Producer side on clock_cpu,
+// 8080 write side on the unshifted clock_sdram (67.1 MHz).
 // GPIO_0 mapping follows FPGA_LCD_INTEGRATION.md: DB[15:0]=GPIO_0[15:0],
 // CSX=[16], DCX=[17], WRX=[18], RESET=[19]. RDX is tied high externally.
 wire        lcd_csx, lcd_dcx, lcd_wrx, lcd_rst_n;
@@ -1454,14 +1412,11 @@ assign GPIO_0[19]   = lcd_rst_n;
 // crossing. It stays on the raw board reset: KEY[0] reloads the ROM and the
 // last save committed to the card (an uncommitted change is lost: LEDR[7]).
 //
-// Saves (save_writer, code/sdcard_loader/): the loader restores the newest
-// valid slot of the card's save region into Cart RAM; the writer commits Cart
-// RAM back after a quiet period or on SW[1]. Its SDRAM reads start only on an
-// edge with no foreground request and no prefetch fill (sv_want has blocked
-// new fills since the previous edge), and keep the port until done. Starved
-// (code looping in ROM without prefetch), the writer forces a take: one edge
-// of idle port (sv_claim) on an edge with no beat in flight, no DMA and no
-// fill, so the completed access is sampled first; then its beat.
+// Saves (save_writer): loader restores the newest valid card slot into Cart
+// RAM; the writer commits it back after SAVE_QUIET_CYCLES or on SW[1]. Writer
+// SDRAM reads take idle slots (sv_want blocks new fills one edge ahead) and keep
+// the port until done; when starved it forces one idle edge (sv_claim) first.
+// Details: code/sdcard_loader/README.md.
 generate
     if (SDCARD_LOADER_EN) begin : generate_sdcard_loader
         wire sd_cs_n, sd_sclk, sd_mosi;
@@ -1581,7 +1536,7 @@ generate
 endgenerate
 
 // ---------------------------------------------------------------------------
-// LCD bring-up dashboard (panel disconnected). OBSERVATION ONLY: touches no LCD
+// LCD bring-up dashboard (works without the panel). OBSERVATION ONLY: no LCD
 // RTL, clocking, or SDC. All indicators are latched levels or divided-counter
 // bits (raw us-wide 8080 strobes are invisible on LEDs).
 // ---------------------------------------------------------------------------
@@ -1900,34 +1855,6 @@ pll  pll(
 	.locked  (pll_lock)
 );
 
-//integer count = 0;
-//wire startup_rst = SW[0] | ~pll_lock;
-//always @(posedge clock_cpu or posedge startup_rst) begin
-//	if (startup_rst) count <= 0;
-//	else if (count >= 32'd249_999) count <= 0;
-//	else count <= count+1;
-//end
-//
-//always @(posedge clock_cpu or posedge startup_rst) begin
-//    if (startup_rst)                 test_clk <= 1'b0;
-//    else if (count == 32'd249_999)   test_clk <= ~test_clk;
-//end
-
-//always @(posedge clock_cpu or posedge startup_rst) begin
-//	if (startup_rst) count <= 0;
-//	else if (count >= 32'd2) count <= 0;
-//	else count <= count+1;
-//end
-//
-//always @(posedge clock_cpu or posedge startup_rst) begin
-//    if (startup_rst)                 test_clk <= 1'b0;
-//    else if (count == 32'd2)   test_clk <= ~test_clk;
-//end
-
-//clkctrl_cpu clkctrl_cpu (
-//	.inclk  (test_clk),  //  altclkctrl_input.inclk
-//	.outclk (clock)  // altclkctrl_output.outclk
-//);
 
 assign nrst = KEY[0];
 assign tap_en = SW[9];

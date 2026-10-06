@@ -1,30 +1,12 @@
 @ ==============================================================================
-@ bus_test.s — Bus controller / bus arbiter / SDRAM controller bring-up test
-@
-@ Datapath under test (gba_rev0.v):
-@     arm7tdmi_top -> bus_arbiter -> bus_controller -> { on-chip region RAMs,
-@                                                        sdram_controller (PAK_ROM) }
-@
-@ Three phases, in the order requested (bus controller -> arbiter -> SDRAM).
-@ Each terminal state is a uniquely-addressed spin loop so the outcome is
-@ visible on HEX0-5 (r15) on hardware; marker registers (r6/r7/r9/r10/r11)
-@ stamp progress for SignalTap / waveform inspection.
-@
-@ ------------------------------------------------------------------------------
-@ RUN PREREQUISITES — this file only *assembles*; runtime is HARDWARE-ONLY:
-@   * bios.mif must exist and the BIOS fetch-address handling in gba_rev0.v
-@     must be correct, or nothing executes (the CPU boots at 0x0 = BIOS region).
-@   * No SDRAM device model exists in-tree and the sim wrapper uses flat SRAM,
-@     so none of these three subsystems is simulatable; Phase 3 in particular is
-@     validated only against the DE1-SoC's physical SDRAM.
-@
-@ ACCESS-WIDTH constraints (region port widths bridged onto the 32-bit bus):
-@   * EWRAM / PAL / VRAM / OAM = 16-bit ports -> use STRH/LDRH.
-@   * IWRAM                    = 32-bit port  -> STRH used here for uniformity.
-@   * PAK_ROM / SDRAM          = 16-bit port  -> use STRH/LDRH.
-@   * CART_RAM                 =  8-bit port  -> use STRB/LDRB.
-@   Read-backs are masked to the port width because DIN's unused upper bits are
-@   undriven on these regions.
+@ bus_test.s - bus controller / bus arbiter / SDRAM controller bring-up test
+@ Path: arm7tdmi_top -> bus_arbiter -> bus_controller -> { region RAMs, SDRAM (PAK_ROM) }.
+@ Phases: 1 bus controller, 2 arbiter (DMA0), 3 SDRAM. Each terminal state is a uniquely
+@ addressed spin loop (visible on HEX0-5 = r15); r6/r7/r9/r10/r11 stamp progress.
+@ Boots at 0x0, so it must be loaded as the BIOS image (INIT_FILE of gba_rev0_sim.v).
+@ Port widths: EWRAM/PAL/VRAM/PAK_ROM/SDRAM 16-bit (STRH/LDRH), IWRAM 32-bit (STRH used
+@ for uniformity), CART_RAM 8-bit (STRB/LDRB). Read-backs are masked to the port width.
+@ No Verilator runner uses this ROM; see README.md "bus_test.s".
 @ ==============================================================================
 
     .arch   armv4t
@@ -140,16 +122,12 @@ reset_handler:
 
 @ ==============================================================================
 @ PHASE 2 — BUS ARBITER via DMA0  (grant-mux exercise; best-effort data check)
-@   Program DMA0 to copy 4 halfwords EWRAM(0x02000010)->IWRAM(0x03000010) with
-@   immediate timing, then trigger it. While dma_active is high the arbiter must
-@   switch addr_bus / data_main / MAS from the CPU over to DMA0, and the top's
-@   `nWAIT <= (dma_active==0)` freezes the CPU (core gates `clk = MCLK & nWAIT`)
-@   for the whole transfer, so the post-DMA read sees a settled result.
+@   Program DMA0 (immediate) to copy 4 halfwords EWRAM 0x02000010 -> IWRAM 0x03000010.
+@   While dma_active the arbiter muxes addr_bus/data_main/MAS from CPU to DMA0 and the
+@   top's nWAIT = ~dma_active freezes the CPU (core clk = MCLK & nWAIT) for the transfer.
 @
-@   CAVEAT: this still only exercises DMA0 with the currently integrated single
-@   channel and simple immediate timing. The compare below stamps R7 (0x0D ok /
-@   0xAD not) and R11 (observed dst), then CONTINUES to Phase 3 — it does not
-@   park, because the SDRAM test is independent.
+@   Best effort: R7 = 0x0D (dst[0] matched) / 0xAD (did not), R11 = observed dst; then
+@   CONTINUES to Phase 3 (the SDRAM test is independent).
 @ ==============================================================================
 
 @ ---- fill EWRAM source buffer 0x02000010.. with A001,A002,A003,A004 ----------
@@ -208,16 +186,10 @@ dma_ok:
 
 @ ==============================================================================
 @ PHASE 3 — SDRAM CONTROLLER  (random-access write + read-back, self-checking)
-@   Current RTL uses sdram_controller_top + sdram_controller: a 16-bit host
-@   interface where each STRH/LDRH issues one addressed SDRAM transaction. The
-@   top-level maps PAK_ROM accesses to this controller and feeds controller
-@   `busy` into nWAIT, so an SDRAM access either completes before the next CPU
-@   clock edge or stalls the CPU until completion.
-@
-@   This phase writes distinct halfwords to nonconsecutive PAK_ROM offsets, then
-@   reads them back in a different order. That checks address use directly and
-@   avoids the old FIFO-streaming assumption. Offsets 0x400 and 0x800000 cross
-@   the controller's row and bank fields respectively.
+@   sdram_controller_top: 16-bit host port, one addressed SDRAM transaction per
+@   STRH/LDRH; PAK_ROM maps to it and `busy` feeds nWAIT. Writes distinct halfwords
+@   to non-consecutive offsets and reads them back in a different order (checks
+@   address-based storage; offsets 0x400 / 0x800000 cross the row / bank fields).
 @ ==============================================================================
 sdram_phase:
 @ ---- write distinct halfwords to addressed SDRAM locations --------------------

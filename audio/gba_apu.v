@@ -1,41 +1,16 @@
 // =============================================================================
 //  gba_apu.v
-//  GBA sound controller: PSG channels 1-4, Direct Sound A/B, and the mixer
-//  (GBATEK "GBA Sound Controller", "DMA Sound").
+//  GBA sound: PSG 1-4, Direct Sound A/B, mixer (GBATEK). One clk edge per GBA
+//  cycle (16.78 MHz).
 //
-//  Bus: the APU owns the sound registers 0x04000060-0x040000A7 (halfword
-//  index 0x030-0x053). Like gba_timers it snoops the IO write bus on the
-//  inverse CPU clock; io_registers stores nothing in this range and reads it
-//  back from `rdata_q`, which is latched on the same `rden` edge as the
-//  io_registers read address, so io_registers applies its read masks to it.
-//  Write-only bits (NRx4 trigger, SOUNDCNT_H FIFO resets) act only on the write
-//  event; their stored copies are masked on read and never used as levels.
-//
-//  Clock: one `clk` edge per GBA system cycle (16.78 MHz). Rates:
-//    frame sequencer 512 Hz = 32768 cycles (length 256 Hz, sweep 128 Hz,
-//    envelope 64 Hz); square duty step 16*(2048-f); wave sample 8*(2048-f);
-//    noise (r==0 ? 1 : 2r) << (s+5), no clock for s >= 14.
-//
-//  SOUNDCNT_X bit 7 off: PSG registers 0x060-0x081 read 0 and ignore writes,
-//  all channels stop, FIFOs neither pop nor request DMA, the output is silent.
-//  SOUNDCNT_H, SOUNDCNT_X, SOUNDBIAS, Wave RAM and the FIFOs stay writable.
-//
-//  Wave RAM: two 16-byte banks. The CPU accesses the bank not selected by
-//  SOUND3CNT_L bit 6; 64-sample mode plays the selected bank, then the other.
-//
-//  Mixer (per side): each PSG channel is +/-volume (square/noise) or the
-//  centred 4-bit wave sample, at most +/-15. The PSG sum is scaled by
-//  (master volume + 1) and the SOUNDCNT_H PSG ratio (25/50/100 %), Direct
-//  Sound adds sample*2 (50 %) or sample*4 (100 %), SOUNDBIAS[9:1] is added and
-//  the result is clamped to 0..0x3FF as on hardware. The PWM resolution field
-//  (SOUNDBIAS[15:14]) is not modelled. The 10-bit level is re-centred on 0x200
-//  to signed 16-bit PCM for the codec.
-//
-//  Direct Sound FIFOs: 8 words each. A 32-bit write pushes one word; 8/16-bit
-//  writes are merged and push when byte 3 is written. A write to a full FIFO
-//  is dropped. Each overflow of the selected timer (TM0/TM1) pops one byte
-//  into the channel sample; if 16 bytes or fewer remain, `dma_req_*` rises and
-//  stays high until the FIFO is written or reset.
+//  Owns 0x04000060-0x040000A7: snoops IO writes on the inverse CPU clock (like
+//  gba_timers); io_registers reads 0x060-0x09F back from rdata_q (latched on
+//  the same rden edge) and masks it. Write-only bits act on the write event
+//  only. SOUNDCNT_X.7 = 0: PSG regs read 0 / ignore writes, everything silent.
+//  FIFOs: 8 words; byte 3 write pushes; full -> drop; timer overflow pops a
+//  byte; <= 16 bytes left -> dma_req until written/reset.
+//  Mixer clamps to 0..0x3FF (SOUNDBIAS[15:14] PWM not modelled), output is
+//  signed 16-bit around 0x200. Rates and mixer math: audio/README.md.
 // =============================================================================
 
 `timescale 1ns / 1ps

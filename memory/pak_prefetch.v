@@ -1,32 +1,15 @@
 // =============================================================================
 //  pak_prefetch.v
-//  Game Pak opcode prefetch for the SDRAM-backed Game Pak (WAITCNT bit 14).
+//  Game Pak opcode prefetch (WAITCNT bit 14) for the SDRAM-backed Game Pak.
+//  clk = inverse CPU clock, one edge per CPU cycle.
 //
-//  Timing follows NanoBoyAdvance's prefetch unit (bus/timing.cc), one `clk`
-//  (inverse CPU clock) edge per CPU cycle:
-//    * An opcode fetch from ROM that misses stops the unit; when that access
-//      completes the unit restarts at the next opcode (count 0) and fetches
-//      opcodes back to back, each taking one sequential access time
-//      (duty = 1+S for Thumb halfwords, 2*(1+S) for ARM words), until the
-//      buffer holds 8 halfwords.
-//    * Filling continues on every cycle, including buffer hits, internal
-//      cycles, and accesses to other regions. A ROM data access, a DMA ROM
-//      access, or an opcode miss stops it.
-//    * A fetch of the buffer head is served in one cycle (no wait states); a
-//      fetch of the opcode being fetched waits for the rest of that fetch.
-//  NanoBoyAdvance's one-cycle stop penalty is not modelled.
-//
-//  Data comes from SDRAM through the shared host port: a read-ahead engine
-//  reads the halfwords of the 8-halfword window starting at the head, one
-//  beat at a time, whenever the port has no foreground request (`port_free`)
-//  and `fill_allow` is set. A fill beat that has started is never abandoned;
-//  the parent stalls a foreground SDRAM request until it completes. A served
-//  access whose data has not arrived yet waits for it, so timing can only err
-//  on the slow side. Fill data from a stream that was stopped is discarded.
-//
-//  `serve` marks the current Game Pak access as handled here: the parent must
-//  not send it to SDRAM and takes `ready`/`rdata` from this module. The
-//  decision is latched per bus beat (`request_toggle` distinguishes repeats).
+//  Timing model = NanoBoyAdvance prefetch unit (8-halfword buffer, restart
+//  after an opcode miss, stopped by ROM data/DMA accesses); see
+//  memory/README.md. Data: read-ahead beats on the shared SDRAM port while
+//  port_free && fill_allow; a started beat is never abandoned (parent stalls
+//  foreground SDRAM until fill_done). Errs only on the slow side.
+//  serve=1: parent must not send this access to SDRAM and takes ready/rdata
+//  from here; latched per bus beat (request_toggle marks repeats).
 // =============================================================================
 
 `timescale 1ns / 1ps
@@ -110,10 +93,8 @@ wire        byp0  = fill_own && fill_done && !fill_stale &&
                     (fill_addr_r == haddr);
 wire        byp1  = fill_own && fill_done && !fill_stale &&
                     (pf_word ? (fill_addr_r == haddr) : (fill_addr_r == haddr + 24'd1));
-// The bypass only lets `ready` count a fill completing at this edge; that
-// edge also writes the fill into buf_data, and the CPU samples `rdata` on the
-// following CPU edge, so the data is always read from the buffer (no
-// combinational path from the SDRAM completion to the data bus).
+// Bypass feeds `ready` only; rdata always comes from buf_data (written on the
+// same edge, sampled by the CPU one edge later): no SDRAM->data-bus comb path.
 wire [15:0] half0 = buf_data[slot0];
 wire [15:0] half1 = buf_data[slot1];
 wire        have0 = buf_valid[slot0] || byp0;
@@ -158,11 +139,9 @@ wire [3:0] count_after = pf_count + (completing ? unit : 4'd0)
 wire [23:0] fetch_after = completing ? pf_fetch + {20'd0, unit} : pf_fetch;
 wire        room_after = (count_after + unit) <= CAPACITY;
 
-// Engine window: request halfwords in [head_after, head_after + 8). Both
-// comparisons use registers only and `consume` (late: it follows the SDRAM
-// completion through `ready`) enters at the final OR, keeping the adders off
-// that half-SDRAM-cycle path. A consume implies its halfwords were requested
-// (fill_ptr >= pf_head + unit), so room_consumed equals the head_after form.
+// Engine window [head_after, head_after+8). `consume` is late (SDRAM done ->
+// ready), so it enters only at the final OR to keep adders off that path;
+// room_consumed is equivalent to the head_after form (consumed => requested).
 wire [23:0] head_after = consume ? pf_head + {20'd0, unit} : pf_head;
 wire [23:0] window_used = fill_ptr - pf_head;
 wire        room_now = (window_used + {20'd0, unit}) <= {20'd0, CAPACITY};
@@ -252,15 +231,10 @@ always @(posedge clk or negedge nrst) begin
         if (restart)
             fill_ptr <= miss_next;
 
-        // A beat that has started stays on the port until it completes; the
-        // next one may follow on the completing edge.
-        // With a 2-cycle duty (Thumb, S=1) the restart edge issues the first
-        // beat itself: the missed opcode's foreground beat completes there (no
-        // fill can be on the port while a foreground request waits), and a
-        // beat takes two CPU cycles, as long as that countdown, so waiting one
-        // more edge made the next opcode one cycle late after every miss.
-        // Longer duties have that cycle of slack; there the port stays free
-        // for a data access right after the miss (mGBA Timing ROM loads).
+        // A started beat holds the port until done; the next may issue on the
+        // completing edge. Duty 2 (Thumb, S=1): the restart edge issues the
+        // first beat itself (else +1 cycle per miss). Longer duties leave the
+        // port free right after a miss for a data access (README).
         if (!fill_own || fill_done) begin
             if (restart && waitcnt[14] && fill_allow &&
                 duty_of(miss_region, miss_word, waitcnt) == 5'd2) begin

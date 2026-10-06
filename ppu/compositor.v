@@ -3,8 +3,8 @@
 
 // The GBA compositor is a fixed four-phase pipeline rather than a controller
 // with variable transitions. The phase is derived from the PPU tick so that
-// palette requests and returned data remain cycle-for-cycle compatible with
-// the Scala implementation:
+// palette requests and returned data stay cycle-exact (port of the original
+// Scala design):
 //   0: request top palette entry     1: capture top palette entry
 //   2: request bottom palette entry  3: capture bottom/pass to blend
 //
@@ -289,13 +289,9 @@ module compositor (
             ? object_data : sort_obj_mosaic;
     end
 
-    // Pull one background FIFO per phase and keep its pixel as that BG's
-    // candidate; the top-two list is built in phase 3 from the OBJ/backdrop
-    // entry and all four candidates, against the live BG enables at that
-    // edge. A DISPCNT BG enable written mid-line therefore takes effect for
-    // every BG of a pixel at the same point, the end of its phase 3 (tick
-    // 45+4x, NanoBoyAdvance's merge cycle 46+4x); sampling BG0's enable in
-    // phase 0 made such a write show one pixel late (mGBA "Layer toggle 2").
+    // One BG FIFO pulled per phase; the top-two list is built in phase 3 from
+    // OBJ/backdrop + all four candidates against the LIVE BG enables, so a
+    // mid-line DISPCNT enable hits every BG at tick 45+4x (NBA merge 46+4x).
     // Strict-less comparisons in BG order reproduce GBA tie ordering: OBJ
     // wins ties with BG, and lower-numbered BG wins BG ties.
     reg        cand_ok [0:3];

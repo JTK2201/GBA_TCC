@@ -1,6 +1,7 @@
 #**************************************************************
-# This .sdc file is created by Terasic Tool.
-# Users are recommended to modify this file to match users logic.
+# gba_rev0 timing constraints (started from the Terasic DE1-SoC template).
+# Every exception below states the handshake/timing argument it relies on;
+# STA closure depends on them. Rebuild + re-run STA after any change.
 #**************************************************************
 
 #**************************************************************
@@ -11,16 +12,9 @@ create_clock -period 20.000ns [get_ports CLOCK3_50]
 create_clock -period 20.000ns [get_ports CLOCK4_50]
 create_clock -period 20.000ns [get_ports CLOCK_50]
 
-#create_clock -period "100 MHz" -name clk_dram [get_ports DRAM_CLK]
 # AUDIO: AUD_XCK (codec MCLK) is clock_cpu forwarded to the pin (see the
 # generated clock below); AUD_BCLK/AUD_DACLRCK are FPGA outputs (I2S master).
-# VGA : 640x480@60Hz
-#create_clock -period "25.18 MHz" -name clk_vga [get_ports VGA_CLK]
-# VGA : 800x600@60Hz
-#create_clock -period "40.0 MHz" -name clk_vga [get_ports VGA_CLK]
-# VGA : 1024x768@60Hz
-#create_clock -period "65.0 MHz" -name clk_vga [get_ports VGA_CLK]
-# VGA : 1280x1024@60Hz
+# VGA (template default; VGA is unused by the design)
 create_clock -period "108.0 MHz" -name clk_vga [get_ports VGA_CLK]
 
 # for enhancing USB BlasterII to be reliable, 25MHz
@@ -33,16 +27,6 @@ set_output_delay -clock altera_reserved_tck 3 [get_ports altera_reserved_tdo]
 # Create Generated Clock
 #**************************************************************
 derive_pll_clocks
-
-#create_generated_clock -name test_clk \
-#      -source {pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk} \
-#      -divide_by 1 \
-#      [get_registers test_clk]
-
-#create_generated_clock -name clock_n \
-#      -source test_clk \
-#      -invert \
-#      [get_nets clock_n]
 
 create_generated_clock -name clk_dram \
       -source {pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk} \
@@ -116,18 +100,6 @@ set_output_delay -min -clock clk_vga -1.485 [get_ports VGA_BLANK]
 # Set Clock Groups
 #**************************************************************
 
-#set_clock_groups -asynchronous \
-#      -group {pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}
-#
-#set_clock_groups -asynchronous \
-#      -group {pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}
-#
-#set_clock_groups -asynchronous \
-#      -group {pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}
-#
-#set_clock_groups -asynchronous \
-#      -group {pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}
-
 #**************************************************************
 # Set False Path
 #**************************************************************
@@ -148,19 +120,15 @@ set_false_path -to [get_ports {LEDR[*]}]
 set_false_path -to [get_ports {AUD_BCLK AUD_DACLRCK AUD_ADCLRCK AUD_DACDAT}]
 set_false_path -to [get_ports {FPGA_I2C_SCLK FPGA_I2C_SDAT}]
 set_false_path -from [get_ports {FPGA_I2C_SDAT}] -to [all_registers]
-#set_false_path -from [get_registers {dma:dma0|data_o[*]}]      -to [get_registers {arm7tdmi_top:arm7tdmi_top|*}]
-#set_false_path -from [get_registers {arm7tdmi_top:arm7tdmi_top|*}]      -to [get_registers {dma:dma0|data_o[*]}]
 
+# SDRAM (67.1 MHz) -> clock_n memories/IO: request-hold CDC. A transaction
+# completes and holds its read data stable between CPU edges, so this is not a
+# real single-cycle path. (Removes report paths; does not speed up silicon.)
 set mem_poins [get_pins -compatibility_mode {bios* iwram* palette_ram* vram* oam* cart_ram* io_registers*}]
 set_false_path -from [get_pins -compatibility_mode sdram_controller*] -to $mem_poins
 
-# gba_timers latches from the same shared data bus that sdram_controller read data drives. The
-# request-hold SDRAM CDC holds read data stable across the 17 MHz CPU capture edge (the txn completes
-# and holds between CPU edges), so this 68->17 MHz crossing is not a real single-cycle path -- the
-# identical basis as the memory-block exception above, which simply omitted the timers. Without this,
-# sdram_controller -> gba_timers is the design's ONLY setup failure (WNS ~-5.5 ns; all 269 failing
-# paths land here). NOTE: this removes the paths from the report; it does not speed up silicon -- the
-# justification is the request-hold handshake, inherited from the exception above.
+# gba_timers latch from the same shared data bus: same request-hold basis (was the
+# only setup failure without it, WNS ~-5.5 ns).
 set_false_path -from [get_pins -compatibility_mode sdram_controller*] -to [get_pins -compatibility_mode gba_timers*]
 # gba_apu snoops the same IO write bus as gba_timers (same basis).
 set_false_path -from [get_pins -compatibility_mode sdram_controller*] -to [get_pins -compatibility_mode gba_apu*]

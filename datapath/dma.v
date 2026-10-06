@@ -1,40 +1,19 @@
 // =============================================================================
 //  dma.v
-//  Single GBA-style DMA channel transfer engine.
+//  One GBA DMA channel. Consumes DMAxSAD/DAD/CNT from io_registers; drives the
+//  bus (src/dst address, MAS, write phase, seq) and the CNT_H clear + IRQ.
 //
-//  Consumes DMAxSAD/DAD/CNT_L/CNT_H register values from `io_registers`, emits
-//  source/destination addresses, transfer size (`MAS`), write-phase flag,
-//  sequential-cycle qualifier, bus-request/active status, completion disable,
-//  and an active-low completion IRQ.
-//  The first source and destination units are non-sequential; later units are
-//  sequential, independently for each side of the alternating DMA bus cycle.
-//  The per-channel 32-bit data latch implements invalid-source/open-bus behavior
-//  and duplicates valid 16-bit reads across both lanes.
-//
-//  Enable has two elapsed activation cycles. Immediate DMA then enters
-//  DMA_START; timed DMA waits in DMA_ARMED with its internal SAD/DAD/count
-//  already loaded. A CPU access already in flight completes before ownership
-//  changes; a newly presented CPU request remains held. DMA_END supplies the
-//  final bus-idle internal cycle, requests CNT_H enable-bit clear, and
-//  optionally pulses the active-low IRQ. Immediate, VBlank, HBlank, and
-//  channel-qualified special starts are inputs from the synthesis top.
-//  `halt == 1` freezes a memory wait; `priority_hold` pauses a lower-priority
-//  channel without repeating its held bus phase.
-//  SRC_MASK/DST_MASK are the channel's address widths (DMA0 27/27, DMA1-2
-//  28/27, DMA3 28/28 bits): a DMA0 source of 0x08000000 reads 0x00000000. The
-//  loaded addresses are also aligned to the unit size, as the hardware ignores
-//  the low bits.
-//  A Game Pak ROM latches the address on the first (N) access and then serves
-//  sequential accesses from its own incrementing counter, whatever the source
-//  mode. `src_reg` is the channel's source register; `src_addr` (the bus
-//  address) follows the cartridge counter while both stay in ROM, and re-latches
-//  src_reg at a 128 KiB counter wrap, like gamepak_rom.v. A decrementing source
-//  therefore reads ROM data upwards but still leaves ROM on schedule.
-//  Known gap: a burst preempted mid-ROM resumes at the counter, not src_reg.
-//  FIFO_CAPABLE (DMA1/DMA2): with start timing 3 the channel is in sound-FIFO
-//  mode. Each `special` request (the FIFO's DMA request) moves 4 words,
-//  32-bit, to a fixed destination, ignoring CNT_L, the transfer-type bit and
-//  the destination control (GBATEK "Sound DMA").
+//  Enable -> 2 activation cycles -> DMA_START (immediate) or DMA_ARMED (timed,
+//  SAD/DAD/count already loaded). An in-flight CPU access finishes before the
+//  hand-over; DMA_END adds the final bus-idle internal cycle.
+//  halt=1 freezes a memory wait; priority_hold pauses a lower-priority channel
+//  without repeating its held bus phase.
+//  SRC_MASK/DST_MASK: per-channel address widths (DMA0 27/27, DMA1-2 28/27,
+//  DMA3 28/28); loaded addresses are unit-aligned.
+//  In ROM, src_addr follows the cartridge's own counter (re-latch at 128 KiB
+//  wrap). Known gap: a burst preempted mid-ROM resumes at the counter.
+//  FIFO_CAPABLE (DMA1/2), timing 3: sound FIFO mode, 4 words per `special`.
+//  Details: datapath/README.md.
 // =============================================================================
 
 module dma #(

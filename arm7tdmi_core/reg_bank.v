@@ -1,40 +1,16 @@
 // =============================================================================
-// ARM7TDMI Register File Module (37 x 32-bit registers)
-// =============================================================================
-// 
-// Reference: ARM7TDMI Data Sheet (ARM DDI 0029E)
-// - Section 1.4: ARM7TDMI Core Diagram (page 1-5) → "Register Bank
-//   (31 x 32-bit registers) (6 status registers)"
-// - Section 3.7: Registers (pages 3-4 to 3-7) → full banking details
-// - Section 3.6: Operating Modes (page 3-4) → mode encoding (CPSR[4:0])
-// - Section 3.8: The Program Status Registers (pages 3-8 to 3-9)
-//   → CPSR + 5×SPSR (one per exception mode)
-// - Section 3.9: Exceptions (banking on mode switch)
-// - Section 4.6: PSR Transfer (MRS, MSR) → direct CPSR/SPSR access
-// 
-// Physical registers:
-//   - r0–r7     : 8 shared
-//   - r8–r12    : 5 normal + 5 FIQ
-//   - r13–r14   : 6 banks (User/System, FIQ, IRQ, SVC, Abort, Undefined)
-//   - r15       : PC (not banked, special pipeline behaviour)
-//   - CPSR      : 1
-//   - SPSR      : 5 (FIQ, IRQ, SVC, Abort, Undefined)
-//   Total = 31 GPR + 6 status = 37 registers (exact match to core diagram)
-// 
-// FPGA notes:
-// - Dual read ports (combinational reads → fast critical path)
-// - Single write port for GPRs (clocked)
-// - Separate ports for CPSR/SPSR (used by MRS/MSR and exception entry)
-// - PC has dedicated write port (used by BX, data processing to r15, branches)
-// - Fully synthesizable on any FPGA (distributed RAM or registers, ~1.2 kbits)
-// - No block RAM required — tiny logic.
+//  reg_bank.v
+//  ARM7TDMI register file: 31 GPRs + CPSR + 5 SPSRs (DDI 0029E 3.6-3.9).
+//  r0-r7 shared, r8-r12 normal/FIQ, r13-r14 x6 banks, r15 = PC.
+//  Three combinational read ports (A, B, S), one clocked GPR write port, plus
+//  dedicated PC, writeback, Thumb-bit and CPSR/SPSR write paths.
 //
-// Current sequencing assumptions:
-// - `cpsr_mode` is already the exception destination mode during entry, so LR
-//   and SPSR writes land in the new bank while the old CPSR is still available.
-// - A flag-setting write to r15 restores CPSR from the active SPSR.
-// - PC writes are aligned to the resulting ARM/Thumb state; BX uses the raw
-//   operand bit 0 before that bit is removed from the architectural PC.
+//  Sequencing assumptions:
+//  - cpsr_mode is already the exception's destination mode during entry, so LR
+//    and SPSR land in the new bank while the old CPSR is still readable.
+//  - A flag-setting write to r15 restores CPSR from the active SPSR.
+//  - PC writes are aligned to the resulting ARM/Thumb state; BX uses the raw
+//    operand bit 0 before it is dropped from the architectural PC.
 // =============================================================================
 
 module reg_bank (
@@ -124,7 +100,7 @@ module reg_bank (
     reg [31:0] spsr_reg  [0:4];   // SPSR[FIQ, IRQ, SVC, Abort, Undef]
 
     // =========================================================================
-    // Helper functions (pure combinational, synthesis-friendly)
+    // Mode -> bank index
     // =========================================================================
     function integer bank_idx;
         input [4:0] mode;
@@ -288,7 +264,7 @@ module reg_bank (
     end
 
     // =========================================================================
-    // Combinational reads (dual port — critical for datapath timing)
+    // Combinational reads (ports A, B, S)
     // =========================================================================
     reg [31:0] rd_a_int = 0;
     reg [31:0] rd_b_int = 0;

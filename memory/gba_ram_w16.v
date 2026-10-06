@@ -17,10 +17,8 @@
 //    Misaligned halfword/word accesses deassert `ready` and report
 //    `misalign_fault` on the registered qualifier path.
 //
-//  Implementation follows the same M10K-inferable pattern as sram.v: storage
-//  and the synchronous read register live in the M10K instance, all ARM
-//  size/sign-extension logic operates on the registered output one stage
-//  later.
+//  Storage is the M10K (altsyncram) wrapper; size/sign formatting runs on its
+//  registered output one stage later.
 // =============================================================================
 
 `timescale 1ns / 1ps
@@ -37,7 +35,7 @@ module gba_ram_w16 #(
     output reg  [31:0]                rdata,
     input  wire                       we,
     input  wire                       rden,
-    input  wire [1:0]				  size,           // 0=byte 1=half
+    input  wire [1:0]				  size,           // 00=byte 01=half 10=word
     input  wire                       sign_extend,
 
     // Status

@@ -1,32 +1,10 @@
 // =============================================================================
 //  sram.v
-//  M10K Block RAM — Byte-Addressed, 32-bit Word, ARM/Thumb Compatible
-// =============================================================================
+//  Byte-addressed 32-bit RAM on one M10K (byte/half/word, optional sign
+//  extension). Used by iwram.v and oam.v.
 //
-//  Description:
-//    Single-port synchronous memory targeting Intel/Altera M10K block RAM.
-//    Byte-addressed, 32-bit datapath, supports byte / halfword / word
-//    transfers with optional sign extension, alignment checking, and ready/fault
-//    outputs. 1-cycle read latency.
-//
-//    This version is structured so Quartus' RAM inference engine recognizes
-//    the memory as a true synchronous block RAM with byte enables. The key
-//    rules followed here:
-//
-//      1. The memory array is read and written ONLY inside a single
-//         clocked always block. No combinational read, no second clocked
-//         block touching `mem`.
-//      2. Byte-enable writes use a generate loop over byte lanes, which
-//         matches the Quartus byte-enable RAM template.
-//      3. The read register has no reset — M10K output registers can't be
-//         reset with arbitrary logic, and adding one disables inference.
-//      4. All ARM size/alignment/sign-extension logic operates on the
-//         registered read data AFTER the RAM, in a separate pipeline stage.
-//
-//  Read timing:
-//        cycle 0:  addr/we/size/sign_extend presented
-//        cycle 1:  rdata valid (registered M10K output, post-processed)
-//
+//  Read latency: 1 clk (addr/size/sign_extend in cycle 0, rdata in cycle 1;
+//  size/lane/sign are registered to line up with the M10K output).
 // =============================================================================
 
 `timescale 1ns / 1ps
@@ -42,7 +20,7 @@ module sram #(
     input  wire [31:0]                wdata,          // write data (right-aligned)
     output reg  [31:0]                rdata,          // read  data (right-aligned)
     input  wire                       we,             // write enable
-    input  wire                       rden,             // write enable
+    input  wire                       rden,           // read enable
     input  wire [1:0]                 size,           // 00=byte 01=half 10=word
     input  wire                       sign_extend,    // sign-extend on read
 
@@ -69,11 +47,8 @@ module sram #(
     // -------------------------------------------------------------------------
     //  Alignment check (combinational)
     // -------------------------------------------------------------------------
-    // The GBA ignores the low address bits of halfword/word accesses: they go
-    // to the aligned address (byteena and word_addr already drop those bits),
-    // and the ARM core rotates misaligned load data itself. misalign_fault is
-    // informational only; a misaligned access must not stall or be dropped
-    // (jsmolka arm.gba test 354 hung the CPU here).
+    // GBA force-aligns half/word accesses (the core rotates misaligned loads).
+    // misalign_fault is informational only: never stall or drop the access.
     wire misalign_comb = (((size == SIZE_HALF) && addr[0]) || ((size == SIZE_WORD) && |addr[1:0])) && (we||rden);
     assign ready = 1'b1;
 
@@ -98,8 +73,7 @@ module sram #(
     end
 
     // -------------------------------------------------------------------------
-    //  Write-data alignment: replicate/shift into the right lanes so each
-    //  byte lane gets the correct data. byteena selects which lanes commit.
+    //  Write data steered to its lanes; byteena selects which lanes commit
     // -------------------------------------------------------------------------
     reg [31:0] wdata_shifted;
     always @(*) begin
@@ -115,14 +89,7 @@ module sram #(
     // Misaligned writes commit to the aligned address (see above).
     wire write_en = we;
 
-    // =========================================================================
-    //  M10K-INFERABLE MEMORY BLOCK
-    //
-    //  Storage + synchronous read register live in a SINGLE always block.
-    //  Byte-enable writes use a generate loop over 8-bit lanes — this is the
-    //  Quartus-recognized byte-enable template that maps to native M10K
-    //  byte-enable hardware.
-    // =========================================================================
+    // Storage: altsyncram wrapper (1-clk read, native byte enables)
 
 	wire [31:0] read_data;
 
@@ -140,10 +107,7 @@ module sram #(
         .q       (read_data)
     );
 
-    // =========================================================================
-    //  Post-RAM pipeline stage: size selection + sign extension
-    //  These signals are pipelined one cycle so they line up with mem_q.
-    // =========================================================================
+    // Access attributes delayed one clk to line up with the M10K read data
     reg [1:0] size_q = 2'b0;
     reg [1:0] byte_lane_q = 2'b0;
     reg       sign_extend_q = 0;
@@ -166,7 +130,6 @@ module sram #(
     reg [31:0] rdata_next = 0;
 
     always @(*) begin
-        // Byte select
         case (byte_lane_q)
             2'b00: byte_sel = read_data[ 7: 0];
             2'b01: byte_sel = read_data[15: 8];
@@ -174,10 +137,8 @@ module sram #(
             2'b11: byte_sel = read_data[31:24];
         endcase
 
-        // Halfword select
         half_sel = byte_lane_q[1] ? read_data[31:16] : read_data[15:0];
 
-        // Final mux
         case (size_q)
             SIZE_BYTE: rdata_next = sign_extend_q ? {{24{byte_sel[7]}},  byte_sel} : {24'h0, byte_sel};
             SIZE_HALF: rdata_next = sign_extend_q ? {{16{half_sel[15]}}, half_sel} : {16'h0, half_sel};
@@ -186,9 +147,7 @@ module sram #(
         endcase
     end
 
-    // -------------------------------------------------------------------------
-    //  Output register (this one CAN have a reset — it's outside the RAM)
-    // -------------------------------------------------------------------------
+    // Combinational output: no extra register beyond the M10K read
     always @(*) begin
         rdata          = rdata_next;
         misalign_fault = misalign_q & we_q;

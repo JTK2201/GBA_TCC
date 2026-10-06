@@ -1,40 +1,14 @@
 @ ==============================================================================
-@ ARM7TDMI Complete Instruction Set Test Suite
-@ University of Wisconsin-Madison ECE 353/315 - ARM7TDMI ISA Reference
-@
-@ GAS (GNU Assembler) version - compatible with arm-none-eabi-gcc
-@
-@ SYNTAX CHANGES FROM armasm TO GAS:
-@   ; comment             ->  @ comment
-@   AREA ..., DATA        ->  .data / .bss
-@   AREA ..., CODE        ->  .text
-@   DCD  val              ->  .word  val
-@   DCW  val              ->  .hword val
-@   DCB  val              ->  .byte  val
-@   SPACE n               ->  .space n
-@   ALIGN                 ->  .balign 4
-@   ARM                   ->  .arm
-@   ENTRY + main          ->  .global _start  +  _start:
-@   END                   ->  (removed - not needed in GAS)
-@   ADRL Rd, lbl          ->  LDR Rd, =lbl   (GAS has no ADRL pseudo)
-@   Labels                ->  must have trailing colon in GAS
-@   Literal pools         ->  .ltorg placed after unconditional branches
-@   CMPS                  ->  CMP  (CMPS is not a valid ARM mnemonic)
-@   OR Rd, Rn, #imm       ->  ORR Rd, Rn, #imm  (typo in ISA reference)
-@
-@ FPGA INTEGRATION NOTES:
-@   • The SWI vector at 0x00000008 must jump to a handler that returns
-@     via: MOVS PC, LR  (i.e. MOV PC, R14_svc with S bit set).
-@   • R13 (SP) is initialised to stack_top at entry (256-byte FD stack).
-@   • Adjust the linker -Ttext address to match your FPGA memory map.
+@ ARM7TDMI complete ARM instruction-set test (GAS, arm-none-eabi). Sections follow the
+@ UW-Madison ECE 353/315 ISA reference. No self-check: results are read from registers
+@ and result_area. The SWI vector at 0x08 must return with MOVS PC, LR. SP = stack_top.
+@ armasm -> GAS conversion notes: see README.md "arm7tdmi_test.s".
 @ ==============================================================================
 
     .arch   armv4t
     .arm
 
-@ ==============================================================================
 @ §0  DATA SECTION  (initialized data)
-@ ==============================================================================
     .section .data
     .balign 4
 
@@ -53,24 +27,18 @@ array4:
 result_area:
     .space  128                 @ scratch workspace for store tests
 
-@ ==============================================================================
 @ §0  BSS SECTION  (stack - zero initialised)
-@ ==============================================================================
     .section .bss
     .balign 4
     .space  256
 stack_top:                      @ SP initialised here; stack grows downward (FD)
 
-@ ==============================================================================
 @ §0  CODE SECTION
-@ ==============================================================================
     .section .text
     .arm
     .global _start
 
-@ ==============================================================================
 @ ENTRY POINT
-@ ==============================================================================
 _start:
     LDR   R13, =stack_top       @ initialise stack pointer (R13 / SP)
 
@@ -1207,10 +1175,8 @@ sec_SWP_SWPB:
     SWPB  R0, R0, [R1]          @ R0 <- old semaphore; write 1
 
 @ ==============================================================================
-@ §24  SWI
-@ NOTE: FPGA SWI vector at 0x00000008 must restore PC via MOVS PC, LR.
-@ The 24-bit immediate is ignored by the processor but readable by the handler
-@ via LR_svc - 4 (bits [23:0]).
+@ §24  SWI  (vector at 0x08 must return via MOVS PC, LR; the 24-bit immediate is
+@ ignored by the CPU, a handler can read it from [LR_svc - 4] bits [23:0])
 @ ==============================================================================
 sec_SWI:
     SWI   #0
@@ -1503,9 +1469,7 @@ sec_SHIFTER_MATRIX:
     TST   R0, R1, RRX
     TEQ   R0, R1, RRX
 
-@ ==============================================================================
 @ HALT  -  spin here forever (test complete)
-@ ==============================================================================
 test_done:
     B     test_done
 

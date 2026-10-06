@@ -1,27 +1,12 @@
 @ ==============================================================================
 @ memory_system_test.s - GBA memory-system diagnostic for gba_rev0
 @
-@ Source of expected map behavior: code/docs/CowBiteSpec/CowBiteSpec.htm, section
-@ "Memory". The GBA memory map targeted by this RTL is:
-@   BIOS  0x00000000, EWRAM 0x02000000, IWRAM 0x03000000,
-@   IO    0x04000000, PAL   0x05000000, VRAM  0x06000000,
-@   OAM   0x07000000, ROM   0x08000000/0A000000/0C000000,
-@   SRAM  0x0E000000/0F000000.
-@
-@ Conformance and loader scope:
-@   Internal memory and I/O checks follow GBA-visible behavior. The FPGA PAK_ROM
-@   aperture is an intentional writable preload target for a future
-@   microSD loader, so their tests follow the implemented storage adapters:
-@   16-bit SDRAM beats for PAK_ROM and byte replication on 8-bit Cart SRAM.
-@   Cartridge protocols, wait-state cycle counts, and open-bus behavior are
-@   outside this diagnostic.
-@
-@ Failure reporting:
-@   R7  = phase number
-@   R0  = 0xPC failure code: P = phase, C = check inside that phase
-@   R8  = observed value
-@   R9  = expected value, or inclusive upper bound for a range check
-@   R10 = address being checked
+@ GBA memory-map diagnostic; expected behavior from docs/CowBiteSpec ("Memory").
+@ Internal memory and I/O follow GBA-visible behavior; the PAK_ROM aperture is a
+@ deliberately writable SDRAM preload target (16-bit beats) and Cart SRAM replicates
+@ bytes. Cartridge protocols, wait-state counts and open bus are out of scope.
+@ Failure: R7 = phase, R0 = 0xPC (P phase, C check), R8 = observed, R9 = expected
+@ (or inclusive upper bound for a range check), R10 = address checked.
 @ ==============================================================================
 
     .arch   armv4t

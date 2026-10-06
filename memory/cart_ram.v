@@ -32,7 +32,7 @@ module cart_ram #(
     output reg  [31:0]                rdata,
     input  wire                       we,
     input  wire                       rden,
-    input  wire [1:0]				  size,           // 0=byte 1=half
+    input  wire [1:0]				  size,           // 00=byte 01=half 10=word
     input  wire                       sign_extend,
 
     // Status

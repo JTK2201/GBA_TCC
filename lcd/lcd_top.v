@@ -85,17 +85,10 @@ module lcd_top #(
     wire [$clog2(NBUF):0] wr_level;     // row-FIFO occupancy (0 with the frame buffer); observation only
 
     generate if (FRAMEBUF) begin : g_fb
-        // TE gate (clk_lcd). With TE mode 0 the panel scans its native lines from TE falling to the
-        // next TE rising edge (low_len cycles); a stream takes T_STREAM cycles (lcd_8080_writer:
-        // 6 clk per pixel incl. the 1-cycle RAM-read re-validation; 13.55 ms at 68 MHz) and is faster
-        // than the scan. A stream started while TE is high leads the
-        // scan for the whole refresh. One started d cycles after the falling edge stays behind the
-        // scan for the rest of that refresh if d >= low_len - T_STREAM, and then leads the next one.
-        // Starts in between would be overtaken mid-panel (a tear), so they wait. Allowing the late
-        // window, not only TE-high, keeps the start delay short enough that the PPU never needs the
-        // buffer still being streamed (no periodic frame drops as the two rates drift). Until one TE
-        // low period has been measured, or if the stream is not faster than the scan, only TE-high
-        // starts are allowed. With TE unwired the QSF pull-up holds it high: free-running streams.
+        // TE gate (clk_lcd): start a stream only where it cannot cross the panel scan: while TE is
+        // high, or d >= low_len - T_STREAM after TE falls (stays behind this refresh, leads the next).
+        // T_STREAM = 6 clk/pixel (13.55 ms). Late window only once low_len is measured and the
+        // stream is faster than the scan. TE unwired -> pull-up high -> free-running. See README.
         localparam integer T_STREAM = HRES * VRES * 6;
         reg  [1:0]  te_s = 2'b00;
         reg         te_d = 1'b0;

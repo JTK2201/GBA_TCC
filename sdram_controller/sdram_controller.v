@@ -259,7 +259,8 @@ always @ (posedge clk)
 
     // Address / beat sequencing. A new access latches the base address,
     // captures its size, and clears the beat counter. A word access then
-    // advances to the high half (col+1, fresh ACT) when the low half ends.
+    // advances to the high half (col+1, same open row: no ACT) when the low
+    // half ends.
     if ((rd_enable || wr_enable) && state == IDLE)
       begin
       haddr_r <= rd_enable ? rd_addr : wr_addr;
