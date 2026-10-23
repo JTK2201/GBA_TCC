@@ -201,7 +201,7 @@ module lcd_initializer #(
                         5'd4 : begin cmd_r <= 8'hC1; param_count <= 4'd1;end
                         5'd5 : begin cmd_r <= 8'hC5; param_count <= 4'd3;end
                         5'd6 : begin cmd_r <= 8'hB0; param_count <= 4'd1;end
-                        5'd7 : begin cmd_r <= 8'hB1; param_count <= 4'd1;end
+                        5'd7 : begin cmd_r <= 8'hB1; param_count <= 4'd2;end // frame rate: FRS/DIVA, RTNA
                         5'd8 : begin cmd_r <= 8'hB4; param_count <= 4'd1;end
                         5'd9 : begin cmd_r <= 8'hB6; param_count <= 4'd3;end
                         5'd10: begin cmd_r <= 8'hB7; param_count <= 4'd1;end
@@ -229,7 +229,7 @@ module lcd_initializer #(
                         5'd5 : param_r <= params_C1;
                         5'd6 : param_r <= params_C5[param_i];
                         5'd7 : param_r <= params_B0;
-                        5'd8 : param_r <= params_B1;
+                        5'd8 : param_r <= param_i[0] ? 8'h10 : params_B1;  // RTNA 0x10: panel ~61.6 Hz; GBA clock is paced to it
                         5'd9 : param_r <= params_B4;
                         5'd10: param_r <= params_B6[param_i];
                         5'd11: param_r <= params_B7;

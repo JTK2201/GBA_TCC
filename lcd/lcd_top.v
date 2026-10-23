@@ -38,7 +38,8 @@ module lcd_top #(
     input  wire        lcd_te,      // panel TE (async); used only with FRAMEBUF=1, else ignored
     output wire [15:0] lcd_db,
 
-    output wire        init_done    // high once the init sequence has completed
+    output wire        init_done,   // high once the init sequence has completed
+    output wire [23:0] te_period    // clk_lcd cycles between TE rising edges (FRAMEBUF=1; debug)
 );
     // RGB555 -> RGB565 with green-endpoint preservation (FPGA_LCD_INTEGRATION.md):
     //   DB = {red5, green5, green_msb, blue5}. This is the ONLY colour conversion in the path;
@@ -94,19 +95,31 @@ module lcd_top #(
         reg         te_d = 1'b0;
         reg  [23:0] since_fall = 24'd0;          // clk_lcd cycles since TE fell (saturating)
         reg  [23:0] late_ok    = 24'hFFFFFF;     // earliest tear-free start after the falling edge
+        reg  [23:0] since_rise = 24'd0;          // clk_lcd cycles since TE rose (saturating)
+        reg  [23:0] te_per     = 24'd0;          // mean of the last 16 TE periods (observation only)
+        reg  [27:0] te_acc     = 28'd0;
+        reg  [3:0]  te_n       = 4'd0;
         always @(posedge clk_lcd or negedge nrst) begin
             if (!nrst) begin
                 te_s <= 2'b00; te_d <= 1'b0; since_fall <= 24'd0; late_ok <= 24'hFFFFFF;
+                since_rise <= 24'd0; te_per <= 24'd0; te_acc <= 28'd0; te_n <= 4'd0;
             end else begin
                 te_s <= {te_s[0], lcd_te};
                 te_d <= te_s[1];
                 if (te_s[1])                   since_fall <= 24'd0;
                 else if (since_fall != 24'hFFFFFF) since_fall <= since_fall + 24'd1;
+                if (te_s[1] && !te_d)        since_rise <= 24'd0;
+                else if (since_rise != 24'hFFFFFF) since_rise <= since_rise + 24'd1;
+                if (te_s[1] && !te_d) begin
+                    te_n   <= te_n + 4'd1;
+                    te_acc <= (te_n == 4'd0) ? {4'd0, since_rise} + 28'd1 : te_acc + since_rise + 28'd1;
+                    if (te_n == 4'd0) te_per <= te_acc[27:4];
+                end
                 if (te_s[1] && !te_d)            // rising edge: since_fall = this refresh's low time
                     late_ok <= (since_fall > T_STREAM) ? since_fall - T_STREAM + TE_MARGIN
                                                        : 24'hFFFFFF;
+                end
             end
-        end
         wire rd_go = (TE_EN == 0) || te_s[1] || (since_fall >= late_ok);
 
         // Two whole source frames, streamed in native panel order when rd_go allows.
@@ -117,17 +130,20 @@ module lcd_top #(
             .frame_start(frame_start_cap), .frame_dropped(frame_dropped)
         );
         assign wr_level = 0;
-    end else begin : g_fifo
-        // Deep FIFO (not 2 line buffers) so the per-row rate mismatch is absorbed and drained in
-        // VBlank; NBUF=32 covers the measured peak backlog of 24 rows with margin.
-        lcd_writer_fifo #(.NBUF(NBUF), .COLS(HRES >> 1)) u_writer (
-            .clk_W(clk_ppu), .clk_R(clk_lcd), .nrst(nrst), .nEN(1'b0),
-            .pixel_i(pixel_rgb565), .pixel_valid(ppu_valid), .ppu_en(ppu_ready),
-            .rd_en(glue_rd_en), .pixel_valid_o(wr_pvo), .pixel_o(wr_pixel),
-            .wr_level(wr_level),
-            .frame_start(frame_start_cap), .frame_dropped(frame_dropped)
-        );
-    end endgenerate
+        assign te_period = te_per;
+        end else begin : g_fifo
+            // Deep FIFO (not 2 line buffers) so the per-row rate mismatch is absorbed and drained in
+            // VBlank; NBUF=32 covers the measured peak backlog of 24 rows with margin.
+            lcd_writer_fifo #(.NBUF(NBUF), .COLS(HRES >> 1)) u_writer (
+                .clk_W(clk_ppu), .clk_R(clk_lcd), .nrst(nrst), .nEN(1'b0),
+                .pixel_i(pixel_rgb565), .pixel_valid(ppu_valid), .ppu_en(ppu_ready),
+                .rd_en(glue_rd_en), .pixel_valid_o(wr_pvo), .pixel_o(wr_pixel),
+                .wr_level(wr_level),
+                .frame_start(frame_start_cap), .frame_dropped(frame_dropped)
+            );
+            assign te_period = 24'd0;
+        end 
+    endgenerate
 
     // ---- per-frame window/RAMWR + pixel-burst writer (streams after init) ----
     wire        glue_csx, glue_dcx, glue_wrx;

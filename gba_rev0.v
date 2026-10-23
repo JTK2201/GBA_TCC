@@ -1369,6 +1369,7 @@ ppu ppu (
 // CSX=[16], DCX=[17], WRX=[18], RESET=[19]. RDX is tied high externally.
 wire        lcd_csx, lcd_dcx, lcd_wrx, lcd_rst_n;
 wire        lcd_ppu_ready, lcd_frame_dropped, lcd_init_done;
+wire [23:0] lcd_te_period;
 wire [15:0] lcd_db;
 
 lcd_top #(
@@ -1393,7 +1394,8 @@ lcd_top #(
     .lcd_rst_n     (lcd_rst_n),
     .lcd_te        (GPIO_0[20]),          // panel TE / FMARK (FPC pin 8); QSF weak pull-up if unwired
     .lcd_db        (lcd_db),
-    .init_done     (lcd_init_done)
+    .init_done     (lcd_init_done),
+    .te_period     (lcd_te_period)
 );
 
 assign GPIO_0[15:0] = lcd_db;
@@ -1650,12 +1652,13 @@ end
 //   01 = {bad scanlines, last bad line number, its pixel count[7:0]} (00 00 00)
 //   10 = {bad panel frames, last panel-frame strobe count[15:0]}     (00 5800 = 153600 low bits)
 //   11 = {FIFO frame drops, last command byte, RAMWR count[7:0]}
+// SW[5]=1 overrides with the panel TE period (mean of 16) in clock_sdram cycles (Hz = 67.105263e6 / value).
 wire [23:0] lcd_dbg_sel =
     (SW[7:6] == 2'b00) ? {lcd_bad_src_frames, lcd_last_src_pix} :
     (SW[7:6] == 2'b01) ? {lcd_bad_lines, lcd_bad_line_num, lcd_bad_line_pix[7:0]} :
     (SW[7:6] == 2'b10) ? {lcd_bad_panel_frames, lcd_last_panel_pix[15:0]} :
                          {lcd_drops, lcd_last_cmd, lcd_frame_cnt[7:0]};
-wire [31:0] lcd_dbg_word = {8'd0, lcd_dbg_sel};
+wire [31:0] lcd_dbg_word = {8'd0, SW[5] ? lcd_te_period : lcd_dbg_sel};
 
 // CPU debug HEX (shown when SW[8]=0), selectable with SW[7:6] for hw-test ROM bring-up:
 //   00 = PC (r15)  : HEX5 = region nibble (8=ROM, 3=IWRAM, ...), HEX4:0 = offset[19:0]
