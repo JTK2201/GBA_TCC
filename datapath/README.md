@@ -3,6 +3,11 @@
 Shared-bus plumbing: `bus_arbiter.v` (CPU/DMA master mux), `bus_controller.v`
 (region decode + read mux) and `dma.v` (one DMA channel, instantiated 4x).
 
+![Bus, memory regions and clock domains](../images/mem.png)
+
+*The arbiter and bus controller in the system: regions `0x0` and `0x3`-`0x7` are
+on-chip M10K, `0x2` and `0x8`-`0xF` go through the SDRAM controller.*
+
 ## Design notes
 
 ### bus_arbiter.v

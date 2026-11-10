@@ -17,16 +17,19 @@ Design decisions, in brief:
   `code/docs/FPGA-SDcard-Reader/` and `code/docs/sdspi/` are GPLv3 reference material:
   gitignored, never to be copied into `code/`.
 
-> **Status (2026-09-28): working on the board** (the SD build is the top's default:
-> `USE_ONCHIP_GAMEPAK=0`, `USE_SDCARD_LOADER=1`). Loads verified on the DE1-SoC, including
-> greenswap from the card. Simulation (Verilator):
-> - loader suite 13/13;
-> - exact-top boot 3/3 (integration mutation-tested);
+> **Status (2026-11-09): working on the board** (the SD build is the top's default:
+> `USE_ONCHIP_GAMEPAK=0`, `USE_SDCARD_LOADER=1`). Board-confirmed: ROM loading (2026-09-27),
+> save restore/commit (2026-10-05), four-game select on `SW[1:0]` and the first-save-after-restore
+> fix (2026-11-09). Simulation (Verilator):
+> - loader suite 26/26;
+> - exact-top boot 4/4 (integration mutation-tested, including game 3 via `SW[1:0]`);
 > - a full 16 MiB Pokemon Emerald load: every halfword matches;
-> - FLASH1M save emulation (see below).
+> - FLASH1M save emulation and save round trips (see below).
 >
-> The SD profile with FLASH1M compiles, fits (40% ALMs) and meets timing with all slacks
-> positive (worst setup +0.97 ns).
+> The current board build (2026-11-09) fits at 52 % ALMs and meets timing in all four
+> corners with no negative slack.
+
+![microSD boot loading and save write-back](../images/sd.png)
 
 ---
 
@@ -93,8 +96,8 @@ Key contract points:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `DIV_INIT` | 21 | init SCLK = clk / (2·(DIV+1)); 21 → ~386 kHz at 17 MHz (spec ≤400 kHz) |
-| `DIV_FAST` | 0 | data SCLK = clk/2 → 8.5 MHz at 17 MHz |
+| `DIV_INIT` | 21 | init SCLK = clk / (2·(DIV+1)); 21 → ~393 kHz at 17.30 MHz (spec ≤400 kHz) |
+| `DIV_FAST` | 0 | data SCLK = clk/2 → 8.65 MHz at 17.30 MHz |
 | `PWRUP_CYCLES` | 0xFFFF | power-on settle before CMD0 (drop this for simulation) |
 | `DESC_LBA` | 2048 | descriptor sector; ROM starts at `DESC_LBA+1` |
 | `PAK_BASE` | 0x8000000 | GBA Game Pak base |

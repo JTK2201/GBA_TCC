@@ -4,6 +4,11 @@ CPU-visible memory regions, IO registers, timers and cartridge peripherals.
 Source comments carry the local facts (latency, encodings, quirks); this file
 holds the longer rationale and history that used to live in those comments.
 
+![Bus, memory regions and clock domains](../images/mem.png)
+
+*Where each region lives: the internal M10K regions on the inverse CPU clock, and
+EWRAM, Game Pak ROM and Cart RAM in SDRAM through `sdram_controller/`.*
+
 ## Design notes
 
 ### sram.v

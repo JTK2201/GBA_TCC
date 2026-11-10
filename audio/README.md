@@ -1,7 +1,8 @@
 # Audio: GBA sound controller + WM8731 line out
 
-Two modules, both on the inverse CPU clock `clock_n` (16.776 MHz, the GBA
-system clock):
+Two modules, both on the inverse CPU clock `clock_n` (17.30 MHz since 2026-10-10,
+3.1 % above the GBA's 16.78 MHz so the frame rate matches the LCD; sound pitch is
+3.1 % high as a result):
 
 | File | Role |
 |------|------|
@@ -24,9 +25,10 @@ io_registers reads ◄── rdata_q          │ dma_req_a/b ──► DMA1/DMA
 - Codec I2C address 0x34 (write only, schematic). The FPGA owns the codec I2C
   bus by default: the bus mux connects FPGA_I2C_* while `HPS_I2C_CONTROL` is
   low (100k resistor), and the bus has 4.7k pull-ups (SDAT is driven open-drain).
-- No crystal on XTI: `AUD_XCK = clock_cpu` is the MCLK (16.776 MHz; datasheet
+- No crystal on XTI: `AUD_XCK = clock_cpu` is the MCLK (17.30 MHz; datasheet
   minimum cycle 54 ns). Normal mode, BOSR=1 (384fs), SR=1000 ->
-  fs = 16.776 MHz / 384 = **43.69 kHz** (0.4 % from the 16.9344 MHz row).
+  fs = 17.30 MHz / 384 = **45.05 kHz** (43.69 kHz at the original 16.78 MHz;
+  2.2 % from the 16.9344 MHz row).
 - The FPGA is the I2S master: BCLK = MCLK/6 (64 BCLK per frame),
   LRCK = MCLK/384, LRCK low = left, MSB one BCLK after the LRCK edge, 16-bit
   samples. All three pins are registered from one counter on the same edge;
@@ -55,8 +57,8 @@ Headphone volume: `SW[4:3]` (synchronized in the top) selects 00 = -60 dB
 change re-sends only the R2 word (zero-cross enabled, so no click).
 
 The I2C master runs at about 100 kHz and never waits on ACK; a missing ACK sets
-`nack`. With `SW[2]` up, `LEDR[0]` is on when the configuration finished with
-every byte ACKed.
+`nack`. `LEDR[0]` is on when the configuration finished with every byte ACKed
+(`SW[2]` no longer gates it; it is the save-commit switch since 2026-11-09).
 
 ## Sound controller (`gba_apu.v`, GBATEK "GBA Sound Controller")
 
@@ -88,7 +90,7 @@ destination, ignoring CNT_L, the transfer-type bit and the destination control.
 ## Not modelled / limits
 
 - SOUNDBIAS[15:14] (PWM resolution and rate). The mixer output is sampled once
-  per codec frame (zero-order hold at 43.69 kHz).
+  per codec frame (zero-order hold at 45.05 kHz).
 - CH1 sweep: the second overflow check after a frequency update is omitted.
 - A CPU FIFO write that coincides with a DMA start is replayed after the DMA
   (true of every IO write in this design) and would push twice. DMA writes do
@@ -113,7 +115,7 @@ destination, ignoring CNT_L, the transfer-type bit and the destination control.
   no underflow, no FIFO write on consecutive edges.
 
 Synthesis/STA (2026-10-04, Quartus 25.1std, `quartus_map`/`quartus_fit`/`quartus_sta`,
-no assembler run): fits at 51 % ALMs; all four corners meet timing (worst setup
+no assembler run; the current board build is 52 % ALMs, STA clean): fits at 51 % ALMs; all four corners meet timing (worst setup
 +0.122 ns on the existing DMA -> SDRAM command path, worst hold +0.087 ns). The
 mixer and channel rates use the registered sound registers, so IO write data
 only reaches register loads; SDRAM-launched bus data into `gba_apu` has the same

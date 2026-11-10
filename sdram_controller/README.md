@@ -3,10 +3,13 @@
 The hand-written SDRAM controller for the DE1-SoC's 16-bit SDRAM (the Terasic
 `Sdram_Control` IP has been removed):
 
-- `sdram_controller.v` is the command engine on `clock_sdram` (67.1 MHz).
+- `sdram_controller.v` is the command engine on `clock_sdram` (69.2 MHz since
+  2026-10-10; 67.1 MHz before, see the top README).
 - `sdram_controller_top.v` is the host wrapper on `clock_n`, the inverse CPU
   clock. It maps EWRAM, Game Pak ROM and Cart RAM into SDRAM and runs the
   request-hold clock crossing.
+
+![Bus, memory regions and clock domains](../images/mem.png)
 
 ## Design notes
 

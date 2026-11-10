@@ -8,6 +8,13 @@ stretched bus cycle freezes the decoder and datapath together.
 Reference: ARM7TDMI Data Sheet, ARM DDI 0029E (sections 3.6-3.9 modes/registers/
 exceptions, 4.5 data processing, 5.x Thumb formats).
 
+![ARM7TDMI core block diagram](../images/cpu_diagram.png)
+
+*ARM7TDMI block diagram (ARM DDI 0029E). In this core, `reg_bank.v` is the register
+bank, `b_shifter.v` the barrel shifter, `alu.v` the 32-bit ALU, `multiplier.v` the
+multiplier, and `decoder.v` the instruction decoder and control logic, including the
+Thumb decoder. Scan and debug (EmbeddedICE) signals are not implemented.*
+
 ## Design notes
 
 ### alu.v

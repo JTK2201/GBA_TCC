@@ -7,6 +7,11 @@ priority and blending). IO registers and the physical VRAM/OAM/palette RAMs live
 in the board top (`gba_rev0.v`, `memory/`). The composed 15-bit pixel stream
 feeds `lcd/lcd_top.v`.
 
+![PPU pixel pipeline](../images/ppu_pixel_pipeline.png)
+
+*The layer renderers run ahead of the compositor, which takes four clocks per pixel in
+three overlapping stages (window + sort, palette lookup, blend + output).*
+
 ## Design notes
 
 ### compositor.v
