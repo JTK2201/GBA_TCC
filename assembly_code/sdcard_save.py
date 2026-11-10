@@ -16,7 +16,8 @@ emulators (mGBA, NanoBoyAdvance) load:
 
     python3 sdcard_save.py extract dump.img game.sav
 
-where dump.img is read from LBA 2048 on, e.g.
+where dump.img is read from the game's descriptor on (LBA 2048 + game *
+0x20000), e.g. for game 0
     sudo dd if=/dev/sdX of=dump.img bs=512 skip=2048 count=<printed by
     gba_to_sdcard.py>
 """
@@ -26,7 +27,8 @@ import sys
 from pathlib import Path
 
 SECTOR = 512
-DESC_LBA = 2048                 # must match rom_loader DESC_LBA
+DESC_LBA = 2048                 # game 0's descriptor; must match rom_loader DESC_LBA
+GAME_STRIDE = 0x20000           # sectors per game area; must match rom_loader GAME_STRIDE
 SLOT_STRIDE = 257               # header + 256 data sectors; rom_loader SLOT_STRIDE
 REGION_SECTORS = 2 * SLOT_STRIDE
 MAGIC = b"GBSV"
@@ -81,13 +83,16 @@ def newest_slot(region: bytes, type_code: int, rom_sum: int):
 def extract(dump_path: Path, sav_path: Path) -> None:
     dump = dump_path.read_bytes()
     if dump[:4] != b"GBAR":
-        raise SystemExit("dump does not start with the GBAR descriptor (dd skip=2048?)")
+        raise SystemExit("dump does not start with the GBAR descriptor "
+                         "(dd skip=<the game's descriptor LBA>?)")
     rom_len, save_lba, rom_sum = struct.unpack("<III", dump[4:16])
     rom = dump[SECTOR:SECTOR + rom_len]
     type_code = save_type(rom)
     if type_code is None:
         raise SystemExit("the ROM carries no supported save tag")
-    off = (save_lba - DESC_LBA) * SECTOR
+    # save_lba is absolute; the dump starts at this game's descriptor.
+    desc_lba = DESC_LBA + ((save_lba - DESC_LBA) // GAME_STRIDE) * GAME_STRIDE
+    off = (save_lba - desc_lba) * SECTOR
     region = dump[off:off + REGION_SECTORS * SECTOR]
     best = newest_slot(region, type_code, rom_sum)
     if best is None:

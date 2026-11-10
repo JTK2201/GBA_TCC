@@ -1,7 +1,9 @@
 """Build the raw microSD image read by code/sdcard_loader/rom_loader.v.
 
-The image starts at the descriptor sector (LBA 2048 on the card) and is
-followed by the ROM, zero-padded to a whole sector:
+The card holds up to four games. Game N (0-3, chosen on the board with
+SW[1:0] at power-up / reset) occupies its own 64 MiB area starting at
+LBA 2048 + N * 0x20000. The image starts at that area's descriptor sector and
+is followed by the ROM, zero-padded to a whole sector:
 
     offset 0x000  "GBAR"                    magic
     offset 0x004  rom_length_bytes (LE32)
@@ -27,7 +29,8 @@ from pathlib import Path
 import sdcard_save
 
 SECTOR = 512
-DESC_LBA = 2048                     # must match rom_loader DESC_LBA
+DESC_LBA = sdcard_save.DESC_LBA     # game 0's descriptor; rom_loader DESC_LBA
+GAME_STRIDE = sdcard_save.GAME_STRIDE   # sectors per game; rom_loader GAME_STRIDE
 MAX_ROM = 32 * 1024 * 1024          # GBA maximum; must match rom_loader MAX_ROM
 LOAD_RATE = 1.06e6                  # bytes/s at 8.5 MHz SCLK (8 bits per byte)
 
@@ -53,9 +56,12 @@ def rom_sum(rom: bytes) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build the raw microSD image for rom_loader.")
     ap.add_argument("rom", type=Path, help="input .gba")
-    ap.add_argument("img", type=Path, help="output image (written to the card at LBA 2048)")
+    ap.add_argument("img", type=Path, help="output image (written at the game's area, see --game)")
+    ap.add_argument("--game", type=int, default=0, choices=range(4),
+                    help="game slot 0-3, selected on the board by SW[1:0] (default 0)")
     ap.add_argument("--save", type=Path, help="import this .sav into save slot A")
     args = ap.parse_args()
+    desc_lba = DESC_LBA + args.game * GAME_STRIDE
 
     rom_path, img_path = args.rom, args.img
     rom = rom_path.read_bytes()
@@ -65,7 +71,7 @@ def main() -> None:
         raise SystemExit(f"ROM is {len(rom)} bytes; the maximum is {MAX_ROM}")
 
     rom_sectors = (len(rom) + SECTOR - 1) // SECTOR
-    save_lba = DESC_LBA + 1 + rom_sectors          # first sector after the ROM
+    save_lba = desc_lba + 1 + rom_sectors          # first sector after the ROM
 
     descriptor = bytearray(SECTOR)
     descriptor[0:4] = b"GBAR"
@@ -90,7 +96,8 @@ def main() -> None:
     img_path.write_bytes(image)
 
     print(f"{rom_path.name}: {len(rom)} bytes -> {img_path} "
-          f"({len(image) // SECTOR} sectors, starting at LBA {DESC_LBA})")
+          f"({len(image) // SECTOR} sectors, starting at LBA {desc_lba})")
+    print(f"game {args.game}: boot it with SW[1:0] = {args.game:02b} (SW1 SW0), then reset")
     print(f"estimated load time at 8.5 MHz: {len(rom) / LOAD_RATE:.1f} s")
     if type_code is None:
         print("save: none (no save tag in the ROM)")
@@ -100,9 +107,9 @@ def main() -> None:
               f"{save_lba + sdcard_save.REGION_SECTORS - 1}"
               + (f"; {args.save} imported into slot A" if args.save else
                  " (not in this image: any save already on the card is kept)"))
-        count = save_lba - DESC_LBA + sdcard_save.REGION_SECTORS
+        count = save_lba - desc_lba + sdcard_save.REGION_SECTORS
         print("to back the save up later (then sdcard_save.py extract):")
-        print(f"    sudo dd if=/dev/sdX of=dump.img bs={SECTOR} skip={DESC_LBA} count={count}")
+        print(f"    sudo dd if=/dev/sdX of=dump.img bs={SECTOR} skip={desc_lba} count={count}")
     if not header_checksum_ok(rom):
         print("warning: GBA header checksum (0xBD) is wrong or missing; "
               "the retail BIOS will not boot this ROM")
@@ -110,7 +117,7 @@ def main() -> None:
     print("To write the card, first identify the device with `lsblk` and make")
     print("sure it is the microSD card -- dd to the wrong device destroys it:")
     print(f"    sudo dd if={img_path} of=/dev/sdX bs={SECTOR} "
-          f"seek={DESC_LBA} conv=fsync")
+          f"seek={desc_lba} conv=fsync")
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ module save_writer #(
     input  wire        save_flash1m,
     input  wire        save_flash512,   // neither: 32 KiB SRAM
     input  wire [31:0] save_lba,
-    input  wire        start_slot,      // from rom_loader, loaded while !enable
+    input  wire        start_slot,      // from rom_loader, loaded until one edge past enable
     input  wire [31:0] start_seq,
     input  wire [31:0] rom_sum,
     input  wire        save_change,     // toggle (cart_flash, CPU clock)
@@ -83,6 +83,10 @@ reg  [31:0] quiet;
 reg  [2:0]  chg_sync;
 reg  [2:0]  req_sync;
 reg         manual;
+// enable one edge late: rom_loader publishes start_slot/start_seq on the same
+// edge as loader_done, so they are loaded while en_q is low (one edge past
+// enable) and no commit can start before that.
+reg         en_q;
 
 // Byte FIFO between SDRAM reads and the card.
 reg  [7:0]  fifo [0:3];
@@ -99,7 +103,7 @@ reg         sum_have;
 reg  [8:0]  hdr_idx;
 
 wire chg     = chg_sync[2] ^ chg_sync[1];
-wire trigger = enable && !error && state == W_IDLE && mstate == 2'd0 &&
+wire trigger = en_q && !error && state == W_IDLE && mstate == 2'd0 &&
                ((dirty && quiet == QUIET_CYCLES) || manual);
 
 assign writing  = (state != W_IDLE);
@@ -129,6 +133,7 @@ always @(posedge clk or negedge rst_n) begin
         chg_sync  <= 3'd0;
         req_sync  <= 3'd0;
         manual    <= 1'b0;
+        en_q      <= 1'b0;
         error     <= 1'b0;
         commits   <= 16'd0;
         sw_start  <= 1'b0;
@@ -154,7 +159,8 @@ always @(posedge clk or negedge rst_n) begin
         req_sync <= {req_sync[1:0], commit_req};
         if (req_sync[2:1] == 2'b01) manual <= 1'b1;
 
-        if (!enable) begin
+        en_q <= enable;
+        if (!en_q) begin
             slot <= start_slot;
             seq  <= start_seq;
         end

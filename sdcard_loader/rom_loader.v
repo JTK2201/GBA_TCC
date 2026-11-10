@@ -3,10 +3,12 @@
 //  Boot-time loader: microSD raw sectors -> SDRAM Game Pak (0x8000000 up).
 //  clk = clock_n (SDRAM host clock, no CDC).
 //
-//  init card -> descriptor at DESC_LBA ("GBAR", length, save_lba, rom_sum) ->
-//  stream ceil(len/512) blocks from DESC_LBA+1 -> verify rom_sum (SPI has no
+//  init card -> descriptor at desc_lba ("GBAR", length, save_lba, rom_sum) ->
+//  stream ceil(len/512) blocks from desc_lba+1 -> verify rom_sum (SPI has no
 //  data CRC) -> optional FLASH1M tag fill / save restore -> loader_done.
 //  Card layout and save slots: sdcard_loader/README.md.
+//  Several games: game N's descriptor is at DESC_LBA + N*GAME_STRIDE; the
+//  parent picks N (game_sel) and must hold it stable while rst_n is high.
 //
 //  Invariants:
 //  - First byte of a pair = low half of the halfword (as gba_to_mif.py; a swap
@@ -34,10 +36,12 @@ module rom_loader #(
     parameter [15:0] DIV_INIT   = 16'd21,
     parameter [15:0] DIV_FAST   = 16'd0,
     parameter [15:0] PWRUP_CYCLES = 16'hFFFF,
-    parameter [31:0] SLOT_STRIDE  = 32'd257       // header + 256 data sectors
+    parameter [31:0] SLOT_STRIDE  = 32'd257,      // header + 256 data sectors
+    parameter [31:0] GAME_STRIDE  = 32'h20000     // sectors per game area (64 MiB)
 )(
     input  wire        clk,
     input  wire        rst_n,
+    input  wire [1:0]  game_sel,       // game area; stable while rst_n is high
 
     // Card pins
     output wire        sd_cs_n,
@@ -102,6 +106,9 @@ reg         rd_start;
 reg  [31:0] rd_lba;
 reg  [16:0] rd_blocks;
 wire        wr_busy, wr_error;
+
+// Start of the selected game's area (descriptor sector).
+wire [31:0] desc_lba = DESC_LBA + {30'd0, game_sel} * GAME_STRIDE;
 
 // Write guard: only whole requests inside [save_lba, save_lba + 2 slots).
 wire [32:0] sw_end   = {1'b0, sw_lba} + {24'd0, sw_blocks};
@@ -276,7 +283,7 @@ always @(posedge clk or negedge rst_n) begin
         end
 
         L_DESCGO: begin
-            rd_lba    <= DESC_LBA;
+            rd_lba    <= desc_lba;
             rd_blocks <= 17'd1;
             rd_start  <= 1'b1;
             descidx   <= 9'd0;
@@ -329,7 +336,7 @@ always @(posedge clk or negedge rst_n) begin
         end
 
         L_ROMGO: begin
-            rd_lba    <= DESC_LBA + 32'd1;
+            rd_lba    <= desc_lba + 32'd1;
             // ceil(len / 512). L_CHECK capped len at MAX_ROM (32 MiB = 2^25), so
             // len[31:26] is zero and the count fits the 17-bit field exactly.
             rd_blocks <= desc_len[25:9] + {16'd0, |desc_len[8:0]};
@@ -408,9 +415,11 @@ always @(posedge clk or negedge rst_n) begin
                     error_code <= ERR_CHECKSUM;
                     lstate     <= L_ERROR;
                 end else if (!save_none &&
-                             save_lba >= DESC_LBA + 32'd1 + {15'd0, rom_blocks} &&
-                             save_lba < 32'hF000_0000) begin
-                    // Save region after the ROM: try to restore from it.
+                             save_lba >= desc_lba + 32'd1 + {15'd0, rom_blocks} &&
+                             save_lba < 32'hF000_0000 &&    // no wrap below
+                             save_lba + {SLOT_STRIDE, 1'b0} <= desc_lba + GAME_STRIDE) begin
+                    // Save region after the ROM, inside this game's area (so a
+                    // commit can never reach another game): restore from it.
                     save_en <= 1'b1;
                     hslot   <= 1'b0;
                     hvalid  <= 2'b00;

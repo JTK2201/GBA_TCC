@@ -41,7 +41,7 @@ All original Verilog-2001 (`` `timescale 1ns/1ps ``). Dependency order is bottom
 | `sd_spi_cmd.v` | One 6-byte command + response. Frames `{01,idx}`+arg+CRC, polls Ncr bytes for R1, reads 0 or 4 trailing bytes (R1 vs R3/R7), raises `timeout` if no R1. |
 | `sd_spi_ctrl.v` | Card init FSM (CMD0/8/55+41/58, captures CCS), block reader (CMD17 single / CMD18+CMD12 multi) **and** block writer (CMD24 / CMD25 + stop token, data response and busy poll). Owns the PHY, muxes it between the command layer and its own raw byte transfers. |
 | `rom_loader.v` | Top. Reads + validates the descriptor sector, latches the ROM length, assembles byte pairs into little-endian halfwords, drives the SDRAM host port, discards the final sector tail, pads an odd length, asserts `loader_done` — or stops with `loader_error` + a code. |
-| `save_writer.v` | Commits Cart RAM back to the card's save region (A/B slots, data then header) after a quiet period or on SW[1]; reads SDRAM in idle port slots, with a forced take when starved. |
+| `save_writer.v` | Commits Cart RAM back to the card's save region (A/B slots, data then header) after a quiet period or on SW[2]; reads SDRAM in idle port slots, with a forced take when starved. |
 
 ### Layering note
 
@@ -54,6 +54,7 @@ lends its write port (`sw_*`, guarded to the save region) to `save_writer`.
 
 ```
 clk, rst_n                          in    system clock / active-low reset
+game_sel[1:0]                       in    game area 0-3 (stable while rst_n is high)
 sd_cs_n, sd_sclk, sd_mosi           out   card pins  (mode-0 SPI)
 sd_miso                             in    card pin   (sampled directly — see below)
 
@@ -100,15 +101,27 @@ Key contract points:
 | `MAX_ROM` | 0x2000000 | 32 MiB, the GBA maximum |
 | `CART_BASE` | 0xE000000 | Cart RAM aperture used for SRAM/flash initialization |
 | `FILL_HALFWORDS` | 0x20000 | tag halfwords zeroed (128 KiB flash, one byte per halfword) |
+| `GAME_STRIDE` | 0x20000 | sectors per game area (64 MiB); game N's descriptor is at `DESC_LBA + N*GAME_STRIDE` |
 
 ---
 
 ## Card layout (raw sectors, no filesystem)
 
+The card holds up to **four games** (2026-11-09). `SW[1:0]` picks one; the top samples
+the switches only while the board reset is asserted (power-up, `KEY[0]`, shield RST),
+so to change games set the switches and press reset. Game N occupies a 64 MiB area:
+
 ```
-LBA 2048       descriptor:  "GBAR" | rom_length_bytes(LE,4) | save_lba(LE,4) | rom_sum(LE,4) | ...
-LBA 2049..     ROM image, contiguous
+base = 2048 + N * 0x20000          (N = SW[1:0]: 2048, 133120, 264192, 395264)
+base           descriptor:  "GBAR" | rom_length_bytes(LE,4) | save_lba(LE,4) | rom_sum(LE,4) | ...
+base+1..       ROM image, contiguous
+save_lba..     save region (514 sectors), must end inside the game's area
 ```
+
+Game 0 is the original single-game layout, so old cards still boot with `SW[1:0] = 00`.
+An empty slot fails like a bad card (`E3`, wrong magic): pick another game and reset.
+`save_lba` is an absolute LBA; saves are enabled only if the region starts after the ROM
+and ends before the next game's area, so one game's commits cannot reach another game.
 
 `rom_sum` is the 32-bit sum of the ROM halfwords as written to SDRAM. SPI mode never
 checks data CRCs, so the loader verifies this sum and refuses to boot on a mismatch (`E7`).
@@ -209,9 +222,12 @@ a real game must have a correct header checksum. `gba_to_sdcard.py` warns when i
 ### Write the card
 
 ```sh
-python3 code/assembly_code/gba_to_sdcard.py game.gba game.img
-sudo dd if=game.img of=/dev/sdX bs=512 seek=2048 conv=fsync   # check sdX with lsblk first
+python3 code/assembly_code/gba_to_sdcard.py --game 1 game.gba game.img
+sudo dd if=game.img of=/dev/sdX bs=512 seek=133120 conv=fsync   # check sdX with lsblk first
 ```
+
+`--game N` (0-3, default 0) places the image in game N's area; the script prints the exact
+`seek=` and the `SW[1:0]` setting. Writing one game never touches the others.
 
 The script only builds the image (descriptor sector + ROM, sector-padded) and prints the
 `dd` command; it never writes a device. The card will look unformatted to a PC afterwards.
@@ -263,7 +279,7 @@ a card read error also turns saves off for the session. Saves are only enabled w
 **Commit (`save_writer.v`, while the game runs).** `cart_flash.save_change` toggles on
 every accepted SRAM write, flash program, and sector or chip erase. A commit starts after
 `SAVE_QUIET_CYCLES` (top parameter, default 17,000,000 ≈ 1 s) with no change, or on a
-rising edge of **SW[1]** (which commits even when nothing changed). The writer:
+rising edge of **SW[2]** (which commits even when nothing changed; it was SW[1] before 2026-11-09). The writer:
 1. reads Cart RAM one halfword at a time and translates flash through
    `tag == gen[sector] ? data : 0xFF` (`cart_flash.gen_out`);
 2. writes the raw image with CMD25 into the data sectors of the slot *not* holding the
@@ -362,7 +378,8 @@ parameters is its own build (`-G` on the testbench top).
 code/simulation/gba_rev0_tb/run_sdcard_boot.sh
 ```
 
-Three cases: boot from the card (`[PASS] booted from microSD …`); a corrupt card, which
+Four cases: boot from the card (`[PASS] booted from microSD …`); the same ROM written as
+game 3 (`--game 3`) and selected with `SW[1:0] = 11`; a corrupt card, which
 must show `E3` and keep the CPU in reset; and no card answering at all (MISO only pulled
 up), which must show `E1 00FF` after the CMD0 retries run out. The no-card case runs about
 3.3 M cycles; the whole runner takes about 30 s.
@@ -373,7 +390,7 @@ up), which must show `E1 00FF` after the CMD0 retries run out. The no-card case 
 code/simulation/gba_rev0_tb/run_sdcard_loader.sh
 ```
 
-Thirteen cases: PHY loopback; load with CCS=1 and CCS=0; min and max card latency; a
+Thirteen cases (25 with the save cases and a `GAME_SEL=3` descriptor-offset case): PHY loopback; load with CCS=1 and CCS=0; min and max card latency; a
 sector-aligned length; a single-sector ROM; two corrupt-descriptor cases (wrong magic,
 zero length) that must stop **without** asserting `loader_done`; a flipped ROM byte that
 must raise `ERR_CHECKSUM`; an "SDRAM outpaced by
