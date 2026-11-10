@@ -106,8 +106,10 @@ set_output_delay -min -clock clk_vga -1.485 [get_ports VGA_BLANK]
 set_false_path -from [get_pins {pll|pll_inst|altera_pll_i|general[0].gpll~FRACTIONAL_PLL|lock}] -to [all_registers]
 set_false_path -from [get_ports {SW[*]}]       -to [all_registers]
 set_false_path -from [get_ports {KEY[*]}]      -to [all_registers]
-# D-pad push-buttons (asynchronous; two-flop synchronizer dpad_meta_n in gba_rev0.v)
-set_false_path -from [get_ports {GPIO_1[32] GPIO_1[33] GPIO_1[34] GPIO_1[35]}] -to [all_registers]
+# Power-on reset bit (gba_rev0.v por_cnt): asynchronous reset source, like KEY[0]
+set_false_path -from [get_registers {por_cnt[*]}] -to [all_registers]
+# Shield push-buttons GPIO_1[35:25] (asynchronous; pad_meta_n / rst_btn_sync_n synchronizers in gba_rev0.v)
+set_false_path -from [get_ports {GPIO_1[23] GPIO_1[25] GPIO_1[26] GPIO_1[27] GPIO_1[28] GPIO_1[29] GPIO_1[30] GPIO_1[31] GPIO_1[32] GPIO_1[33] GPIO_1[34] GPIO_1[35]}] -to [all_registers]
 # LCD panel TE (GPIO_0[20]): asynchronous, 2-FF synchronized into clk_lcd in lcd_top.
 set_false_path -from [get_ports {GPIO_0[20]}] -to [all_registers]
 

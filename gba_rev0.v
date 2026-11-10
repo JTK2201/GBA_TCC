@@ -5,7 +5,7 @@
 //      ARM7TDMI + DMA0..3 -> bus_arbiter -> bus_controller -> memory regions
 //      IO registers + timers -> IF/IE/IME, DMA control, WAITCNT, HALTCNT
 //      PPU -> VRAM/OAM/palette fetch ports -> lcd_top (ILI9488 on GPIO_0)
-//      KEY[1:3] -> A/B/Start; GPIO_1[35:32] -> debounced D-pad
+//      KEY[1:3] -> A/B/Start; shield buttons on GPIO_1[35:25] (debounced D-pad, A/B/Start/Select/L/R, RST)
 //      timers + DMA1/2 sound FIFO -> gba_apu -> audio_codec -> WM8731
 //      microSD (GPIO_1[3:0]) -> rom_loader / save_writer -> SDRAM
 //
@@ -117,6 +117,9 @@ parameter USE_ONCHIP_GAMEPAK = 1'b0;
 // default; without a card it holds the CPU in reset, so card-less SDRAM-PAK
 // simulations override it to 0.
 parameter USE_SDCARD_LOADER = 1'b1;
+// Power-on reset length: nrst is released 2^(POR_BITS-1) CLOCK_50 cycles after
+// PLL lock (21 -> ~21 ms). Testbenches pass a small value to skip the wait.
+parameter POR_BITS = 21;
 localparam SDCARD_LOADER_EN = USE_SDCARD_LOADER && !USE_ONCHIP_GAMEPAK;
 // Cart RAM is plain SRAM unless the loaded ROM carries the "FLASH1M_V" library
 // tag (detected by the SD loader), which selects the emulated FLASH1M chip
@@ -128,7 +131,7 @@ parameter FORCE_FLASH1M = 1'b0;
 // enables it regardless, for builds without the loader.
 parameter FORCE_RTC = 1'b0;
 // SD build: saves are committed to the card's save region (save_writer) once
-// the game has not changed them for this many CPU cycles (~1 s), or on SW[1].
+// the game has not changed them for this many CPU cycles (~1 s), or on SW[2].
 parameter SAVE_QUIET_CYCLES = 32'd17_000_000;
 // LCD adapter (code/lcd/lcd_top.v). LCD_FRAMEBUF: 1 = double frame buffer
 // streamed in the panel's native scan order (~152 M10K, no diagonal tear);
@@ -205,42 +208,51 @@ always @(posedge clock_n or negedge nrst) begin
     end
 end
 
-// D-pad on GPIO_1[35:32] = {Up, Left, Right, Down}: external push-buttons to
-// GND with the FPGA weak pull-ups (QSF), so active-low like KEY. They are not
-// debounced on the board: after the two synchronizer stages, a new state is
+// Shield buttons, all push-buttons to GND with a 10k pull-up on the shield (and the
+// FPGA weak pull-up, QSF, so an unplugged header reads released), active-low like KEY:
+//   GPIO_1[35:32] = {Up, Left, Right, Down}            (header pins 40..37)
+//   GPIO_1[23]    = Up, alternate (header pin 26): rework wire for a shield with a
+//                   broken pin-40 track; Up is pressed if either pin is low
+//   GPIO_1[31:26] = {R, L, Select, Start, B, A}         (header pins 36..31)
+//   GPIO_1[25]    = RST                                 (header pin 28, see the power-on reset)
+// They are not debounced on the board: after the two synchronizer stages, a new state is
 // accepted only once it has been stable for 2^16 clock_n cycles (~3.9 ms).
+// pad_n = {Up, Left, Right, Down, R, L, Select, Start, B, A}
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-reg [3:0] dpad_meta_n;
+reg [9:0] pad_meta_n;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON"} *)
-reg [3:0] dpad_sync_n;
-reg [3:0] dpad_n;
-reg [15:0] dpad_stable_count;
+reg [9:0] pad_sync_n;
+reg [9:0] pad_n;
+reg [15:0] pad_stable_count;
 
 always @(posedge clock_n or negedge nrst) begin
     if (!nrst) begin
-        dpad_meta_n <= 4'b1111;
-        dpad_sync_n <= 4'b1111;
-        dpad_n <= 4'b1111;
-        dpad_stable_count <= 16'd0;
+        pad_meta_n <= 10'h3ff;
+        pad_sync_n <= 10'h3ff;
+        pad_n <= 10'h3ff;
+        pad_stable_count <= 16'd0;
     end else begin
-        dpad_meta_n <= GPIO_1[35:32];
-        dpad_sync_n <= dpad_meta_n;
-        if (dpad_sync_n == dpad_n)
-            dpad_stable_count <= 16'd0;
-        else if (&dpad_stable_count) begin
-            dpad_n <= dpad_sync_n;
-            dpad_stable_count <= 16'd0;
+        pad_meta_n <= {GPIO_1[35] & GPIO_1[23], GPIO_1[34:32], GPIO_1[31:26]};
+        pad_sync_n <= pad_meta_n;
+        if (pad_sync_n == pad_n)
+            pad_stable_count <= 16'd0;
+        else if (&pad_stable_count) begin
+            pad_n <= pad_sync_n;
+            pad_stable_count <= 16'd0;
         end else
-            dpad_stable_count <= dpad_stable_count + 16'd1;
+            pad_stable_count <= pad_stable_count + 16'd1;
     end
 end
 
-// KEYINPUT bits: 0=A, 1=B, 3=Start, 4=Right, 5=Left, 6=Up, 7=Down.
-// Select and the shoulder buttons remain released.
-wire [15:0] keypad_input = {6'b000000, 2'b11,
-                            dpad_n[0], dpad_n[3], dpad_n[2], dpad_n[1],
-                            keypad_sync_n[2], 1'b1,
-                            keypad_sync_n[1:0]};
+// KEYINPUT bits: 0=A, 1=B, 2=Select, 3=Start, 4=Right, 5=Left, 6=Up, 7=Down, 8=R, 9=L.
+// A/B/Start read as pressed from either the DE1 KEY[1..3] or the shield button.
+wire [15:0] keypad_input = {6'b000000,
+                            pad_n[4], pad_n[5],                       // L, R
+                            pad_n[6], pad_n[9], pad_n[8], pad_n[7],   // Down, Up, Left, Right
+                            keypad_sync_n[2] & pad_n[2],              // Start
+                            pad_n[3],                                 // Select
+                            keypad_sync_n[1] & pad_n[1],              // B
+                            keypad_sync_n[0] & pad_n[0]};             // A
 
 wire [31:0] r [0:15];
 
@@ -1124,7 +1136,7 @@ gba_apu gba_apu (
 
 // WM8731 line out: clock_cpu is the codec MCLK (384fs -> 43.69 kHz); the
 // codec driver is the I2S master on the same (inverse) clock and configures
-// the codec over I2C after reset. SW[2] shows its status on LEDR[0].
+// the codec over I2C after reset. LEDR[0] shows its status.
 wire audio_config_done, audio_nack;
 // Headphone volume from SW[4:3]: 00 = -60 dB, 01 = -47 dB, 10 = -33 dB, 11 = -20 dB.
 reg [1:0] audio_vol_sw_meta = 2'b00, audio_vol_sw = 2'b00;
@@ -1177,7 +1189,7 @@ io_registers io_registers (
     .vblank_status_i (ppu_vblank_status),
     .hblank_status_i (ppu_hblank_status),
     .vcount_match_i  (ppu_vcount_match_q),
-    .keypad_i	(keypad_input), // REG_KEY (active low): A, B, and Start
+    .keypad_i	(keypad_input), // REG_KEY (active low): all ten GBA buttons
     .irq_request_i (irq_request),
     .sound_status_i (4'd0),    // SOUNDCNT_X bits 0-3 come from gba_apu (sound_rdata)
     .sound_rdata_i  (sound_rdata),
@@ -1415,12 +1427,26 @@ assign GPIO_0[19]   = lcd_rst_n;
 // last save committed to the card (an uncommitted change is lost: LEDR[7]).
 //
 // Saves (save_writer): loader restores the newest valid card slot into Cart
-// RAM; the writer commits it back after SAVE_QUIET_CYCLES or on SW[1]. Writer
+// RAM; the writer commits it back after SAVE_QUIET_CYCLES or on SW[2]. Writer
 // SDRAM reads take idle slots (sv_want blocks new fills one edge ahead) and keep
 // the port until done; when starved it forces one idle edge (sv_claim) first.
 // Details: code/sdcard_loader/README.md.
+//
+// Game select: SW[1:0] picks one of four games on the card (game N's area
+// starts at LBA 2048 + N*0x20000). It is sampled only while nrst is low
+// (power-on, KEY[0], shield RST), so moving the switches during play changes
+// nothing until the next reset.
 generate
     if (SDCARD_LOADER_EN) begin : generate_sdcard_loader
+        (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *)
+        reg [1:0] game_sw_meta = 2'b00;
+        reg [1:0] game_sw      = 2'b00;
+        reg [1:0] game_sel     = 2'b00;
+        always @(posedge clock_n) begin
+            game_sw_meta <= SW[1:0];
+            game_sw      <= game_sw_meta;
+            if (!nrst) game_sel <= game_sw;
+        end
         wire sd_cs_n, sd_sclk, sd_mosi;
         wire        save_en, save_warn, save_slot;
         wire [31:0] save_lba, save_seq, save_rom_sum;
@@ -1433,6 +1459,7 @@ generate
         rom_loader sdcard_loader (
             .clk           (clock_n),
             .rst_n         (nrst),
+            .game_sel      (game_sel),
             .sd_cs_n       (sd_cs_n),
             .sd_sclk       (sd_sclk),
             .sd_mosi       (sd_mosi),
@@ -1482,7 +1509,7 @@ generate
             .start_seq     (save_seq),
             .rom_sum       (save_rom_sum),
             .save_change   (save_change),
-            .commit_req    (SW[1]),
+            .commit_req    (SW[2]),
             .sw_start      (sw_start),
             .sw_lba        (sw_lba),
             .sw_blocks     (sw_blocks),
@@ -1848,8 +1875,7 @@ seg_display seg_display(
 
 pll  pll(
 	.refclk	(CLOCK_50),
-//	.rst	(~nrst|| SW[0]),
-	.rst	(SW[0]),
+	.rst	(1'b0),     // SW[0] is the SD game select; the POR below covers start-up
 
 	.outclk_0(clock_cpu),       // 17 MHz
 	.outclk_1(clock_sdram),     // 4*17 MHz
@@ -1859,9 +1885,25 @@ pll  pll(
 );
 
 
-assign nrst = KEY[0];
+// Power-on reset: hold everything (SDRAM controller, SD loader, LCD, CPU) until
+// the PLL has locked and ~21 ms more (2^20 CLOCK_50 cycles). The SDRAM needs
+// >=100 us of stable power and clock before its init sequence, which the
+// controller does not wait for itself (POR_BITS); without this a cold power-up loaded a
+// corrupted ROM and only a KEY[0] press recovered it. Async like KEY[0] (SDC).
+// The shield RST button (GPIO_1[25], not debounced) restarts the same count, so it
+// acts like KEY[0] and its release bounce is absorbed by the hold time.
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *)
+reg [1:0]          rst_btn_sync_n = 2'b11;
+reg [POR_BITS-1:0] por_cnt = {POR_BITS{1'b0}};
+wire               por_done = por_cnt[POR_BITS-1];
+always @(posedge CLOCK_50)
+    rst_btn_sync_n <= {rst_btn_sync_n[0], GPIO_1[25]};
+always @(posedge CLOCK_50)
+    if (!pll_lock || !rst_btn_sync_n[1]) por_cnt <= {POR_BITS{1'b0}};
+    else if (!por_done) por_cnt <= por_cnt + 1'b1;
+assign nrst = KEY[0] && por_done;
 assign tap_en = SW[9];
-assign LEDR[0] = SW[2] ? (audio_config_done && !audio_nack) : clock;
+assign LEDR[0] = audio_config_done && !audio_nack;
 assign LEDR[1] = !(CPSR[7] || CPSR[6]);
 // LCD bring-up status LEDs (LEDR[2:0] keep their CPU-debug meaning):
 assign LEDR[3] = lcd_init_done;      // steady ON = init sequence completed
